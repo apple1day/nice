@@ -1,19 +1,56 @@
 #!/bin/bash
-# The release bundle places this script beside the payload, recovery and apksigner.
+# The release bundle places this script beside payload.apk, payload.properties and apksigner.jar.
+# The original encrypted signing backup may be supplied with NICE_MOBILE_RECOVERY_FILE.
 set -euo pipefail
 umask 077
 bundle=$(cd -- "$(dirname -- "$0")" && pwd -P)
 payload="$bundle/payload.apk"
-recovery="$bundle/NiceVideos-Mobile-Recovery.tar.age"
+metadata="$bundle/payload.properties"
+recovery=${NICE_MOBILE_RECOVERY_FILE:-"$bundle/NiceVideos-Mobile-Recovery.tar.age"}
 signer="$bundle/apksigner.jar"
-output="$bundle/NiceVideos-Android-1.3.12-Update.apk"
 expected=94b219553d6b9f07108b25d9be09764e94445e9f140200635e33ba7626f6a21b
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
 [[ $# -le 1 ]] || die '可选参数为一个 SSH 私钥文件路径。'
-for file in "$payload" "$recovery" "$signer"; do
-    [[ -s "$file" ]] || die "请先完整解压更新包，缺少文件 $(basename "$file")。"
+for file in "$payload" "$metadata" "$signer"; do
+    [[ -f "$file" && -r "$file" && -s "$file" ]] || die "请先完整解压更新包，缺少文件 $(basename "$file")。"
 done
+# Treat generated metadata as data, never executable shell input. The hash binds
+# its version to the exact payload checked by the APK build/verification step.
+packageName='' versionName='' versionCode='' payloadSha256=''
+seen='|'
+while IFS= read -r line || [[ -n "$line" ]]; do
+    line=${line%$'\r'}
+    [[ "$line" == *=* ]] || die 'payload.properties 格式错误，请重新下载完整更新包。'
+    key=${line%%=*}
+    value=${line#*=}
+    case "$key" in
+        packageName|versionName|versionCode|payloadSha256) ;;
+        *) die "payload.properties 包含未知字段：$key。" ;;
+    esac
+    [[ "$seen" != *"|$key|"* ]] || die "payload.properties 包含重复字段：$key。"
+    seen="$seen$key|"
+    case "$key" in
+        packageName) packageName=$value ;;
+        versionName) versionName=$value ;;
+        versionCode) versionCode=$value ;;
+        payloadSha256) payloadSha256=$value ;;
+    esac
+done < "$metadata"
+[[ -n "$packageName" && -n "$versionName" && -n "$versionCode" && -n "$payloadSha256" ]] ||
+    die 'payload.properties 缺少必需字段，请重新下载完整更新包。'
+[[ "$packageName" == com.anxiong.nicevideos.mobile ]] ||
+    die '此更新工具只支持原版 Nice 视频（com.anxiong.nicevideos.mobile），安装包标识不匹配。'
+version_pattern='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?(\+[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$'
+[[ "$versionName" =~ $version_pattern ]] || die 'payload.properties 的 versionName 格式错误。'
+[[ "$versionCode" =~ ^[1-9][0-9]*$ ]] || die 'payload.properties 的 versionCode 必须是正整数。'
+[[ "$payloadSha256" =~ ^[0-9a-f]{64}$ ]] || die 'payload.properties 的 payloadSha256 格式错误。'
+command -v shasum >/dev/null 2>&1 || die '缺少 shasum，无法核对安装包完整性。'
+actual=$(shasum -a 256 < "$payload") || die '无法计算 payload.apk 的 SHA-256。'
+[[ "${actual%% *}" == "$payloadSha256" ]] ||
+    die 'payload.apk 与版本元数据的 SHA-256 不匹配，请重新下载完整更新包。'
+output="$bundle/NiceVideos-Android-$versionName-Update.apk"
+
 command -v java >/dev/null 2>&1 && java -version >/dev/null 2>&1 ||
     die '请先安装 Java 17 或更高版本，再双击此文件。使用 Homebrew 可运行 brew install --cask temurin@17。'
 work=$(mktemp -d "${TMPDIR:-/tmp}/nice-mobile.XXXXXXXX")
@@ -61,6 +98,9 @@ if [[ -e "$output" || -L "$output" ]]; then
     fi
     die "已有不同的同名文件，请先为它改名，再重新运行。原文件位于 $output"
 fi
+
+[[ -f "$recovery" && -r "$recovery" && -s "$recovery" ]] ||
+    die '缺少原版 Nice 视频的加密签名备份。请将原有 NiceVideos-Mobile-Recovery.tar.age 放到本工具旁，或设置 NICE_MOBILE_RECOVERY_FILE 指向原有备份；不能使用下载版的备份或新生成的密钥替代。'
 
 case "$(uname -m)" in
     arm64|aarch64) age="$bundle/tools/age-arm64" ;;
@@ -113,4 +153,4 @@ verify_owner "$signed" || die '签名校验失败，请核对备份是否属于�
 same_payload "$payload" "$signed" || die '输出文件内容校验失败。'
 mv -n -- "$signed" "$output"
 [[ ! -e "$signed" ]] || die '另一个同名安装包已存在，原文件已保留。'
-printf '覆盖更新包已生成，可以发送到平板，点开安装。\n%s\n' "$output"
+printf '覆盖更新包 %s（%s）已生成，可以发送到平板，点开安装。\n%s\n' "$versionName" "$versionCode" "$output"

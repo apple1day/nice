@@ -1,6 +1,22 @@
 # Nice 视频 · Android
 
-## Android 1.3.14（26）开发版
+## Android 1.3.14（26）与 APK 更新
+
+当前源码版本由 [`version.properties`](./version.properties) 统一管理。Gradle、APK 校验、分发文件名和本机更新工具读取同一份版本信息。
+
+**获取本次构建：** 打开 [Android APK build and update 工作流](https://github.com/apple1day/nice/actions/workflows/android-mobile.yml)，选择对应提交且状态成功的运行，下载 `NiceVideos-Android-<版本>-<渠道>` artifact，解压后安装其中的 APK。`release.json` 记录实际包名、版本、签名指纹、SHA-256 和是否通过旧包兼容性校验；`SHA256SUMS` 可用于核对下载内容。仓库里早期的 `NiceVideos-Mobile.apk` 和 `releases/1.3.12/` 是历史包及升级测试基线，不代表最新构建。
+
+| 渠道 | 安装包 | 应用标识 | 更新对象 |
+| --- | --- | --- | --- |
+| downloads | `NiceVideos-Android-1.3.14.apk` | `com.anxiong.nicevideos.mobile.downloads` | 已安装的「Nice 视频·下载」；必须使用原 Downloads 签名 |
+| mobile | `NiceVideos-Android-1.3.14-Mobile.apk` | `com.anxiong.nicevideos.mobile` | 原版「Nice 视频」；必须使用原 Mobile 签名 |
+| preview | `NiceVideos-Android-1.3.14-Preview.apk` | `com.anxiong.nicevideos.vr.preview` | 独立预览安装，不是上面两个正式包的覆盖更新 |
+
+CI 优先使用已配置的 Downloads 签名，其次使用原 Mobile 签名。两组签名均未配置时只生成明确标记的 Preview；不会创建新证书冒充旧应用更新。Preview 的临时调试签名也不保证能覆盖以前的 Preview。正式更新在打包时校验实际 APK 包名、版本号和签名，使用对应已发布旧包做 Android 15 `adb install -r` 升级检查，不会通过重签旧包来模拟兼容。
+
+在设备上使用系统文件管理器打开适合当前应用的 APK，按系统提示完成安装；也可使用 `adb install -r <安装包路径>`。签名不符时应保留旧应用及其视频，恢复原签名后重新构建。当前 App 没有内置自动检查及下载 APK 的更新器。
+
+### 1.3.14 的功能
 
 本地列表在进入页面、回到 App 和前台停留时自动检查已完成的视频；确认文件不存在时只移除对应片库记录（包括收藏）。常驻「一键清理已删除的视频」可立即重新扫描。正在下载、下载失败、无法确认文件不存在、权限异常、未挂载的存储和无法确认的外置/云端文档保留。清理不会调用远端删除接口，也不会删除任何本机文件。
 
@@ -120,15 +136,64 @@ python3 android/tools/legacy_download_backup.py restore "$HOME/NiceVideos-1.2-ba
 
 ## 自行构建
 
-使用 JDK 17、Android SDK Platform 35 及 Build Tools 35.0.0。Gradle Wrapper 位于本目录。
+使用 JDK 17、Python 3、Android SDK Platform 35 及 Build Tools 35.0.0，设置 `ANDROID_HOME`。Gradle Wrapper 位于本目录。以下命令从仓库根目录运行：
+
+```sh
+bash android/build-apk.sh preview
+```
+
+验证后的文件位于 `android/app/build/distributions/1.3.14-preview/`。脚本会运行单元测试，再核对真实 APK 版本和签名，生成版本化 APK、`release.json` 与 `SHA256SUMS`。它不会将历史 APK 改名后作为新版。
+
+要生成可以覆盖「Nice 视频·下载」的更新包，使用原 Downloads 的 PKCS12 签名文件（alias 为 `nice-mobile`）：
+
+```sh
+export NICE_MOBILE_STORE_FILE="/absolute/path/to/original-downloads.p12"
+read -r -s -p 'Signing password: ' NICE_MOBILE_STORE_PASS
+export NICE_MOBILE_STORE_PASS
+bash android/build-apk.sh downloads
+unset NICE_MOBILE_STORE_PASS
+```
+
+上面的交互式密码读取命令在 Bash 中执行。原版「Nice 视频」使用它自己的签名文件，并将最后的 `downloads` 改为 `mobile`。两种正式渠道都必须与对应历史 APK 的证书一致，版本号必须更大；缺少或用错签名会停止，不会自动改用其他签名。
+
+### CI 签名与升级验收
+
+在仓库 Actions secrets 中配置已有签名的一整组值；不要用新生成的 keystore 替换已发布应用的签名：
+
+| 渠道 | PKCS12 文件的 Base64 | 密码 |
+| --- | --- | --- |
+| downloads | `NICE_DOWNLOADS_KEYSTORE_B64` | `NICE_DOWNLOADS_STORE_PASS` |
+| mobile | `NICE_MOBILE_KEYSTORE_B64` | `NICE_MOBILE_STORE_PASS` |
+
+只配置一半会报错。来自 fork 的 PR 没有这些 secrets，因此只构建预览包。`main` 推送和相关 PR 会触发统一构建；也可手动运行工作流。旧的 download/move 工作流转为调用统一构建流程，避免分别维护版本和签名逻辑。
+
+后续发版只修改 `version.properties` 中的 `versionName` 和递增的 `versionCode`；`releases/1.3.12/` 与原 `NiceVideos-Mobile.apk` 的版本属于历史测试基线，应保留。更换升级基线时，必须使用同一应用身份、实际已发布的旧包。
+
+### 原版 Mobile 本机更新工具
+
+CI 的 owner update kit 用于原包名 `com.anxiong.nicevideos.mobile`。它包含待签名 payload、与 payload 内容绑定的 `payload.properties`、签名工具及脚本，**仍需要原 Mobile 的加密签名备份和对应 SSH 私钥**。Downloads 的备份不能替代 Mobile 的备份。该工具包本身不是已经签好的覆盖安装包。
+
+本机安装 Java 17 和 `age` 后，完整解压工具包，将原来的 `NiceVideos-Mobile-Recovery.tar.age` 放在脚本旁，或者通过 `NICE_MOBILE_RECOVERY_FILE` 指定已有备份路径。原备份若仍保存在历史 Actions artifact，可从 [1.3.10 构建](https://github.com/apple1day/nice/actions/runs/45960534474) 的 `Mobile-owner-encrypted-recovery` 下载并妥善保存；Actions artifact 会过期。
+
+```sh
+cd /path/to/extracted-owner-update-kit
+NICE_MOBILE_RECOVERY_FILE="/path/to/NiceVideos-Mobile-Recovery.tar.age" \
+  bash 更新安装包.command "$HOME/.ssh/id_ed25519"
+```
+
+脚本先验证 metadata、payload 内容和原包名，再使用本机私钥解封已有签名备份。输出文件名随 payload 版本生成，例如 `NiceVideos-Android-1.3.14-Update.apk`，并检查原始签名指纹及 APK 内容。没有对应备份时会明确停止；不同内容的同名文件也不会被覆盖。私钥和解封后的 keystore 不需要提交到 Git。
+
+### 测试
+
+打包与更新脚本的回归检查无需 Android SDK：
+
+```sh
+python3 -m unittest discover -s android/tools -p 'test_*.py' -v
+```
+
+运行设备测试另需 FFmpeg、Python 3 和一台 Android 设备或模拟器。测试资源由 Gradle 生成，只放入测试包：
 
 ```sh
 cd android
-./gradlew :app:assembleDebug :app:assembleVrPreview
-```
-
-原包名版本输出为 `app/build/outputs/apk/debug/app-debug.apk`，并存版为 `app/build/outputs/apk/vrPreview/app-vrPreview.apk`。运行设备测试另需 FFmpeg、Python 3 和一台 Android 设备或模拟器。测试资源由 Gradle 生成，只放入测试包。
-
-```sh
 ./gradlew :app:connectedDebugAndroidTest
 ```

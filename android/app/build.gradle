@@ -2,6 +2,15 @@ plugins {
     id 'com.android.application'
 }
 
+def releaseVersion = new Properties()
+rootProject.file('version.properties').withInputStream { releaseVersion.load(it) }
+def releaseName = releaseVersion.getProperty('versionName')
+def releaseCode = releaseVersion.getProperty('versionCode')
+if (!(releaseName ==~ /[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?/) ||
+        !(releaseCode ==~ /[1-9][0-9]*/) || releaseCode.toLong() > 2100000000L) {
+    throw new GradleException('Invalid Android version.properties')
+}
+
 android {
     namespace 'com.anxiong.nicevideos'
     compileSdk 35
@@ -10,8 +19,8 @@ android {
         applicationId 'com.anxiong.nicevideos'
         minSdk 26
         targetSdk 35
-        versionCode 26
-        versionName '1.3.14'
+        versionCode releaseCode.toInteger()
+        versionName releaseName
         manifestPlaceholders = [niceAppLabel: 'Nice 视频 VR']
         resValue 'bool', 'start_in_vr_library', 'false'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'

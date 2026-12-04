@@ -4,14 +4,16 @@ on:
     branches: [main]
     paths:
       - 'android/**'
-      - '!android/NiceVideos.apk'
-      - '!android/NiceVideos-VR.apk'
+      - '!android/**/*.apk'
+      - '!android/**/*.md'
+      - 'ios/tools/make_large_mp4_fixture.py'
       - '.github/workflows/android.yml'
   pull_request:
     paths:
       - 'android/**'
-      - '!android/NiceVideos.apk'
-      - '!android/NiceVideos-VR.apk'
+      - '!android/**/*.apk'
+      - '!android/**/*.md'
+      - 'ios/tools/make_large_mp4_fixture.py'
       - '.github/workflows/android.yml'
   workflow_dispatch:
 
@@ -29,11 +31,21 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
+      - name: Read Android version and check packaging tools
+        id: version
+        working-directory: android
+        run: |
+          python3 tools/apk_release.py version --github-env "$GITHUB_ENV"
+          python3 -m unittest discover -s tools -p 'test_*.py'
       - name: Install media fixture tools
         run: |
+          set -euo pipefail
           if ! command -v ffmpeg >/dev/null; then
             sudo apt-get update -qq
             sudo apt-get install -y ffmpeg
+          fi
+          if [[ ! -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" ]]; then
+            sdkmanager 'build-tools;35.0.0'
           fi
       - name: Assemble app and tests
         working-directory: android
@@ -45,17 +57,8 @@ jobs:
           set -euo pipefail
           cp app/build/outputs/apk/debug/app-debug.apk NiceVideos.apk
           cp app/build/outputs/apk/vrPreview/app-vrPreview.apk NiceVideos-VR.apk
-          for apk in NiceVideos.apk NiceVideos-VR.apk; do
-            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$apk"
-            "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" | sed -n '1,15p'
-            sha256sum "$apk"
-          done
-      - uses: actions/upload-artifact@v4
-        with:
-          name: NiceVideos-Android
-          path: |
-            android/NiceVideos.apk
-            android/NiceVideos-VR.apk
+          python3 tools/apk_release.py package --apk NiceVideos.apk --channel preview --output-dir "$RUNNER_TEMP/regression-apks/preview"
+          python3 tools/apk_release.py package --apk NiceVideos-VR.apk --channel vrpreview --output-dir "$RUNNER_TEMP/regression-apks/vrpreview"
       - name: Enable KVM for Android Emulator
         run: sudo chmod 666 /dev/kvm
       - name: Test installed APK on Android
@@ -93,6 +96,14 @@ jobs:
           if not count:
               raise SystemExit("No instrumentation tests executed")
           PY
+          cmp "$RUNNER_TEMP/regression-apks/preview/NiceVideos-Android-$VERSION_NAME-Preview.apk" NiceVideos.apk
+          cmp "$RUNNER_TEMP/regression-apks/vrpreview/NiceVideos-Android-$VERSION_NAME-VR-Preview.apk" NiceVideos-VR.apk
+      - name: Save tested regression preview APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: NiceVideos-Android-${{ env.VERSION_NAME }}-regression-previews
+          if-no-files-found: error
+          path: ${{ runner.temp }}/regression-apks/
       - name: Save Android test results
         if: always()
         uses: actions/upload-artifact@v4
@@ -102,29 +113,3 @@ jobs:
             android/app/build/reports/androidTests/
             android/app/build/outputs/androidTest-results/
             android/app/build/reports/tests/
-
-  package:
-    name: Register verified APK for repository distribution
-    needs: android
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: NiceVideos-Android
-      - name: Register APK blob
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          for apk in NiceVideos.apk NiceVideos-VR.apk; do
-            echo "Registering $apk"
-            python3 - "$apk" <<'PY' | gh api --method POST "repos/$GITHUB_REPOSITORY/git/blobs" --input - --jq '.sha'
-          import base64, json, pathlib, sys
-          data = pathlib.Path(sys.argv[1]).read_bytes()
-          print(json.dumps({"content": base64.b64encode(data).decode("ascii"), "encoding": "base64"}))
-          PY
-            sha256sum "$apk"
-          done
