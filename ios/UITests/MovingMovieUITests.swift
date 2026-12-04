@@ -105,26 +105,32 @@ final class MovingMovieUITests: XCTestCase {
         defer { app.terminate(); XCUIDevice.shared.orientation = .portrait }
         let surface = app.descendants(matching: .any)["playbackSurfaceToggle"]
         try require(surface.waitForExistence(timeout: 15), app.debugDescription)
-        revealControls(surface)
         let formats = app.buttons["videoFormatButton"]
-        formats.tap()
+        let enterTaps = try PlaybackControlTap.perform(in: app, button: formats, surface: surface,
+            expecting: "The chart did not enter panorama playback") {
+                formats.exists && formats.value as? String == "360° · 左右 SBS · 双眼"
+            }
+        try require(enterTaps == 1, "Entering panorama must send exactly one target tap")
+        func chartFrame(panned: Bool = false) throws -> (phase: Int?, description: String) {
+            let pair = try sampleEyes(image: XCUIScreen.main.screenshot().image,
+                                      viewport: surface.frame, window: app.frame)
+            let eye = pair.0
+            let longitudeMatches = panned ? eye.r > 148 : abs(eye.r - 128) < 16
+            let matches = longitudeMatches && abs(eye.g - 128) < 16 && (20...96).contains(eye.b)
+                && abs(pair.1.r - eye.r) < 14 && abs(pair.1.g - eye.g) < 14
+                && abs((pair.1.b - eye.b) - 128) < 12
+            return (matches ? (eye.b < 58 ? 0 : 1) : nil, "\(pair)")
+        }
         func checkChart(_ description: String, moving: Bool = false, panned: Bool = false) throws {
             var phases = Set<Int>()
             var last = ""
             let deadline = Date().addingTimeInterval(10)
             while Date() < deadline {
-                let pair = try sampleEyes(image: XCUIScreen.main.screenshot().image,
-                                          viewport: surface.frame, window: app.frame)
-                last = "\(pair)"
-                let eye = pair.0
-                let longitudeMatches = panned ? eye.r > 148 : abs(eye.r - 128) < 16
-                if longitudeMatches && abs(eye.g - 128) < 16 && (20...96).contains(eye.b) {
-                    let phase = eye.b < 58 ? 0 : 1
-                    if abs(pair.1.r - eye.r) < 14 && abs(pair.1.g - eye.g) < 14
-                        && abs((pair.1.b - eye.b) - 128) < 12 {
-                        phases.insert(phase)
-                        if !moving || phases.count == 2 { return }
-                    }
+                let frame = try chartFrame(panned: panned)
+                last = frame.description
+                if let phase = frame.phase {
+                    phases.insert(phase)
+                    if !moving || phases.count == 2 { return }
                 }
                 RunLoop.current.run(until: Date().addingTimeInterval(0.12))
             }
@@ -140,11 +146,21 @@ final class MovingMovieUITests: XCTestCase {
         let to = surface.coordinate(withNormalizedOffset: CGVector(dx: 0.38, dy: 0.5))
         from.press(forDuration: 0.15, thenDragTo: to)
         try checkChart("leftward drag turns right", panned: true)
-        revealControls(surface)
-        app.buttons["vrRecenterButton"].tap()
+        // A raw AX tap can outlive the four-second HUD interval and try to
+        // scroll a vanished overlay into view. Cache a ready coordinate and
+        // send one target touch, then only observe the actual rendered heading.
+        let recenterTaps = try PlaybackControlTap.perform(in: app, button: app.buttons["vrRecenterButton"], surface: surface,
+            expecting: "Recenter did not restore the forward heading in both eyes") {
+                guard let frame = try? chartFrame() else { return false }
+                return frame.phase != nil
+            }
+        try require(recenterTaps == 1, "Recenter must send exactly one target tap")
         try checkChart("recenter restores moving forward rays in both eyes", moving: true)
-        revealControls(surface)
-        formats.tap()
+        let settingsTaps = try PlaybackControlTap.perform(in: app, button: formats, surface: surface,
+            expecting: "The chart format control did not open VR settings", timeout: 5) {
+                app.navigationBars["VR 设置"].exists
+            }
+        try require(settingsTaps == 1, "Opening VR settings must send exactly one target tap")
         try require(app.navigationBars["VR 设置"].waitForExistence(timeout: 5), app.debugDescription)
         let copy = app.buttons["copyPlaybackDiagnostics"]
         try require(copy.waitForExistence(timeout: 5) && copy.isHittable, "Missing diagnostics action")
