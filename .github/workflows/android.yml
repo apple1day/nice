@@ -113,3 +113,4 @@ jobs:
             android/app/build/reports/androidTests/
             android/app/build/outputs/androidTest-results/
             android/app/build/reports/tests/
+            ${{ runner.temp }}/nice-legacy-*.bin
