@@ -136,7 +136,38 @@ python3 android/tools/legacy_download_backup.py restore "$HOME/NiceVideos-1.2-ba
 
 ## 自行构建
 
-使用 JDK 17、Python 3、Android SDK Platform 35 及 Build Tools 35.0.0，设置 `ANDROID_HOME`。Gradle Wrapper 位于本目录。以下命令从仓库根目录运行：
+使用 JDK 17、Python 3、Android SDK Platform 35 及 Build Tools 35.0.0，设置 `ANDROID_HOME`。Gradle Wrapper 位于本目录。
+
+### Mac 首次配置
+
+如果终端提示 `Unable to locate a Java Runtime`，说明当前构建进程没有找到可用的 Java。macOS 的 `/usr/bin/java` 可能只是系统启动入口，能找到这个命令不代表已安装 JDK。已安装 Homebrew 时，执行：
+
+```sh
+brew install --cask temurin@17
+export JAVA_HOME="$(/usr/libexec/java_home -v 17)"
+export PATH="$JAVA_HOME/bin:$PATH"
+java -version
+javac -version
+```
+
+两条版本命令应显示 `17.x`。没有 Homebrew 时，可从 [Eclipse Temurin 官方下载页](https://adoptium.net/temurin/releases/?version=17&os=mac)安装 macOS JDK 17，再执行上面的环境变量和版本检查命令。使用的是完整 JDK，包含 `java` 和 `javac`。
+
+构建脚本会实际运行 Java 和编译器检查环境；未设置 `JAVA_HOME` 时，在 Mac 上优先寻找系统登记的 JDK 17 和 Homebrew 的 `openjdk@17`，然后检查 `PATH`。显式设置但无效的 `JAVA_HOME` 会给出错误和修复命令，不会悄悄切换到另一个版本。当前 Gradle 8.11.1 与 Android Gradle Plugin 8.9.2 组合接受 JDK 17–23，推荐与 CI 一致的 JDK 17。
+
+首次准备 Android SDK 时，在 [Android Studio](https://developer.android.com/studio) 的 SDK Manager 中安装 **Android SDK Platform 35**、**Android SDK Build-Tools 35.0.0** 和 **Android SDK Platform-Tools**。将 `ANDROID_HOME` 设置为 SDK Manager 显示的实际 SDK Location；使用 Mac 常见的默认位置时：
+
+```sh
+export ANDROID_HOME="$HOME/Library/Android/sdk"
+export PATH="$ANDROID_HOME/platform-tools:$PATH"
+```
+
+`JAVA_HOME`、`ANDROID_HOME` 的这些设置对当前终端生效；需要长期使用时，可按自己的 JDK 和 SDK 路径写入 `~/.zshrc`。若随后出现 `SDK location not found`，应检查 SDK 安装和 `ANDROID_HOME`，无需重新处理 Git 分支。
+
+环境配置参考：[Android 构建的 JDK 要求](https://developer.android.com/build/jdks)、[Gradle 8.11.1 Java 兼容范围](https://docs.gradle.org/8.11.1/userguide/compatibility.html)、[Temurin 17 的 Homebrew 安装命令](https://formulae.brew.sh/cask/temurin@17)。
+
+### 构建 APK
+
+以下命令从仓库根目录运行：
 
 ```sh
 bash android/build-apk.sh preview
