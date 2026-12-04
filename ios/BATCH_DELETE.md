@@ -1,6 +1,6 @@
-# v1.2_batch_delete：本地视频与下载任务批量删除
+# 本地视频与下载任务批量删除
 
-在 v1.1_watch_delete 的播放、滑动切换、待删除队列和删除恢复事务之上增加；本次不修改 Go 后端、播放器内核、Bundle Identifier 或已有数据格式。
+已合入 `main`。批量删除复用播放保护、下载批次校验和可恢复存储事务；使用现有 Bundle Identifier 与下载索引。
 
 ## 操作
 
@@ -25,7 +25,7 @@
 - `NiceVideos/BatchDeletion.swift`：确认快照、删除范围复核、结果汇总；复用原存储事务。
 - `NiceVideos/BatchDeletionViews.swift`：本地列表、下载任务页及共用的选择/确认/结果展示。
 - `NiceVideos/Views.swift`：保留根页面、服务器页面、设置页面；本地及下载页面移入新文件。
-- `Tests/BatchDeletionTests.swift`：13 项选择/批量删除回归测试。
+- `Tests/BatchDeletionTests.swift`：选择、批量删除与已删除记录清理的回归测试。
 - `check-batch-delete.sh`：10 项可独立运行的 Swift 选择状态检查。
 
 ## 拉取后运行
@@ -34,8 +34,8 @@
 
 ```bash
 git fetch origin
-git switch v1.2_batch_delete
-git pull --ff-only origin v1.2_batch_delete
+git switch main
+git pull --ff-only origin main
 cd ios
 bash setup.sh
 open NiceVideos.xcworkspace
@@ -57,6 +57,12 @@ bash ios/test.sh
 
 代码编写环境已运行 10 项 Swift 选择状态检查，并对新增/修改 Swift 文件做语法解析。没有本地 Xcode/iOS SDK，完整 App 编译、上述 XCTest 及真机交互结果应以 GitHub Actions 和设备验收为准。模拟的延迟回调测试不会发出网络请求，也不代替真机后台下载测试。
 
-CI 增加仅针对 `v1.2_batch_delete` 的 push 触发，保留原 PR/手动触发及其余测试步骤。
+CI 在 `main` 和 `v1.2_batch_delete` 的相关文件 push 时触发，并保留 PR/手动触发及其余测试步骤。
+
+## 旧分支整合
+
+`v1.1_watch_delete` 的批删实现已由现有 `BatchDeletion`、`BatchSelection` 和 `BatchDeletionViews` 接替；未并存旧版 `BatchRemoval` 或重复的 `OfflineView`/`TransfersView`。两版都有的确认快照、下载 attempt 隔离、可见项全选、播放保护和事务回滚继续由现有测试覆盖。
+
+当前共享下载目录允许用户通过「文件」管理内容。未完成任务对应路径上的已有文件可能属于用户，因此清理任务时保留该文件，只移除私有任务数据；不能恢复旧测试里直接删除该路径的行为。确认期间已完成的下载仍会跳过，已删除记录还可单独清理，列表搜索与收藏筛选保持现有行为。
 
 真机验收：搜索后全选删除只影响可见文件；取消确认不删除；选中行不触发播放；同时存在本地视频、进行中和失败任务时清空下载页，确认本地视频仍可播放；正在下载的任务被删除后不再传输/重新出现；空列表按钮禁用；横屏及大字号下按钮可见；重启 App 后删除结果仍正确。

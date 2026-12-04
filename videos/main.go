@@ -550,7 +550,7 @@ func main() {
 	mux.HandleFunc("/api/upload", uploadVideo)
 	mux.Handle("/", spaHandler())
 
-	handler := logRequest(cors(withNativeUploads(mux, videoDir)))
+	handler := logRequest(cors(withFileDownloads(withNativeUploads(mux, videoDir), videoDir)))
 
 	addr := ":" + port
 	log.Printf("视频站点已启动: http://localhost%s", addr)

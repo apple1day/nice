@@ -56,6 +56,8 @@ struct NiceVideosApp: App {
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--ui-test-playback") {
                 PlaybackUITestFixtureView()
+            } else if ProcessInfo.processInfo.arguments.contains("--ui-test-file-library") {
+                FileLibraryUITestFixture()
             } else if ProcessInfo.processInfo.arguments.contains("--ui-test-file-picker") ||
                         ProcessInfo.processInfo.arguments.contains("--ui-test-vr-folder") ||
                         ProcessInfo.processInfo.arguments.contains("--ui-test-deleted-records") {

@@ -25,6 +25,12 @@ private func byteLabel(_ bytes: Int64) -> String {
                 }
                 .navigationViewStyle(.stack)
                 .tabItem { Label("已下载", systemImage: "folder") }
+
+                NavigationView {
+                    FilesPage(server: store.server)
+                }
+                .navigationViewStyle(.stack)
+                .tabItem { Label("文件", systemImage: "doc") }
             }
             .task { await store.refresh() }
             .onChange(of: scenePhase) { phase in

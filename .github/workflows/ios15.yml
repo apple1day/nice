@@ -29,6 +29,9 @@ jobs:
         run: |
           xcrun swiftc -target "$(uname -m)-apple-macosx13.0" -parse-as-library Sources/VideoFiles.swift Sources/VideoStore.swift Tests/VideoStateChecks.swift -o "$RUNNER_TEMP/video-state-checks"
           "$RUNNER_TEMP/video-state-checks"
+      - name: Check image and file download, persistence and deletion policies
+        if: ${{ !cancelled() }}
+        run: bash check-files.sh
       - name: Build Release for iPhone with the iOS 15 deployment target
         if: ${{ !cancelled() }}
         run: |

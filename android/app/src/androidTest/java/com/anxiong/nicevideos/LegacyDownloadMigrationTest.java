@@ -149,6 +149,8 @@ public final class LegacyDownloadMigrationTest {
         byte[] modern = {6, 7, 8, 9};
         VideoLibrary.Entry old = legacy(privateName, original, original.length);
         VideoLibrary.Entry publicEntry = legacy(publicName, modern, modern.length);
+        String position = UUID.nameUUIDFromBytes(library.uri(old).toString().getBytes(StandardCharsets.UTF_8)).toString();
+        android.content.SharedPreferences bookmarks = app.getSharedPreferences("video_positions", Context.MODE_PRIVATE);
         Uri occupied = null;
         Instrumentation.ActivityMonitor picker = new Instrumentation.ActivityMonitor() {
             @Override public Instrumentation.ActivityResult onStartActivity(Intent intent) {
@@ -160,6 +162,7 @@ public final class LegacyDownloadMigrationTest {
             }
         };
         try {
+            assertTrue(bookmarks.edit().putLong(position, 12500L).commit());
             assertTrue(migration.migrate(publicEntry.id));
             String oldRecord = library.prefs.getString("movie." + old.id, null);
             String publicRecord = library.prefs.getString("movie." + publicEntry.id, null);
@@ -201,10 +204,12 @@ public final class LegacyDownloadMigrationTest {
                 assertEquals(3, exportNames(tree).size());
                 assertBytes(library.uri(publicEntry), modern);
                 assertArrayEquals(original, Files.readAllBytes(library.file(old).toPath()));
+                assertEquals(12500L, bookmarks.getLong(position, 0));
                 assertEquals(oldRecord, library.prefs.getString("movie." + old.id, null));
                 assertEquals(publicRecord, library.prefs.getString("movie." + publicEntry.id, null));
             }
         } finally {
+            bookmarks.edit().remove(position).commit();
             library.remove(library.find(old.id));
             library.remove(library.find(publicEntry.id));
             if (occupied != null) app.getContentResolver().delete(occupied, null, null);

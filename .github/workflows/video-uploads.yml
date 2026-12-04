@@ -1,4 +1,4 @@
-name: Video uploads
+name: Video uploads and file downloads
 on:
   push:
     paths: ['videos/**', 'ios/**', '.github/workflows/video-uploads.yml']
@@ -17,7 +17,7 @@ jobs:
         with:
           go-version-file: videos/go.mod
           cache: false
-      - name: Test server uploads and existing handlers
+      - name: Test uploads, file downloads and existing video handlers
         working-directory: videos
         env:
           VIDEO_DIR: ${{ runner.temp }}/native-upload-media

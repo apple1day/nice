@@ -42,6 +42,8 @@ struct LibraryRootView: View {
                 .tabItem { Label("VR", systemImage: "eyeglasses").accessibilityIdentifier("vrFolderTab") }
             NavigationStack { ServerCatalogView() }
                 .tabItem { Label("服务器", systemImage: "server.rack") }
+            NavigationStack { FileLibraryTab(videoStore: store) }
+                .tabItem { Label("文件", systemImage: "folder").accessibilityIdentifier("fileLibraryTab") }
             NavigationStack { TransfersView() }
                 .tabItem { Label("下载", systemImage: "arrow.down.circle") }
             NavigationStack { LocalUploadView(store: store) }

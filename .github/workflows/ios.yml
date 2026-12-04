@@ -2,6 +2,7 @@ name: iOS native offline VLC app
 on:
   push:
     branches:
+      - 'main'
       - 'v1.2_batch_delete'
     paths:
       - 'ios/**'

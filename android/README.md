@@ -77,6 +77,8 @@ Android 1.3.0（版本号 6），适用于 Android 8.0 及以上手机和平板�
 
 ## 先导出到手机公共存储
 
+**已经安装 83 KB 的 1.0 原版（`com.anxiong.nicevideos`）时**，使用 [经典版导出说明](./CLASSIC_EXPORT.md) 和 `python3 android/tools/export_classic.py`。该工具从原安装复制已完成的视频并校验内容，Mac 也可使用文档中的双击启动包。1.0.1 导出 APK 作为历史兼容包保留；当前版本和更新渠道仍以上面的 1.3.14 构建说明为准。
+
 **已经安装仓库的 1.2.0，有旧下载时请先保留它。** 在 Mac 上连接手机或平板，授权 USB 调试，确认已安装 Python 3.8+ 和 Android 平台工具（`adb devices` 显示设备状态为 `device`）。在本分支仓库根目录运行：
 
 ```sh
