@@ -47,7 +47,9 @@ def sdk_tool(name):
         sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
         directories = list((Path(sdk) / "build-tools").glob("*")) if sdk else []
         directories = [p for p in directories if re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", p.name)]
-        directories.sort(key=lambda p: tuple(map(int, p.name.split("."))), reverse=True)
+        # Match the documented/CI build tools when available instead of silently
+        # changing verifier behaviour with the runner image's newest SDK.
+        directories.sort(key=lambda p: (p.name == "35.0.0", tuple(map(int, p.name.split(".")))), reverse=True)
         candidates = [p / name for p in directories]
         on_path = shutil.which(name)
         if on_path:
@@ -81,11 +83,15 @@ def apk_identity(apk):
 
 def certificates(apk):
     output = run_tool("apksigner", "verify", "--verbose", "--print-certs", apk)
-    digests = re.findall(r"^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]{64})$",
-                         output, flags=re.MULTILINE)
+    # apksigner uses SDK-range labels for v3.1 signers. Source-stamp certificates
+    # and public-key hashes must not be mistaken for APK signing certificates.
+    signer = r"(?:#[0-9]+|\(minSdkVersion=[0-9]+(?: \(dev release=true\))?, maxSdkVersion=[0-9]+\))"
+    pattern = re.compile(r"Signer " + signer + r" certificate SHA-256 digest: ([0-9a-fA-F]{64})")
+    digests = [match.group(1).lower() for line in output.splitlines()
+               for match in [pattern.fullmatch(line.strip())] if match]
     if not digests:
-        raise ValueError("APK signature verification returned no signing certificate")
-    return sorted(d.lower() for d in digests)
+        raise ValueError("APK signature verification returned no signing certificate:\n" + output[:3000])
+    return sorted(set(digests))
 
 
 def validate_current(identity, channel, version):

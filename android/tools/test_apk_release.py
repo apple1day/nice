@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -140,6 +141,29 @@ class ReleaseTests(unittest.TestCase):
         with mock.patch.object(release, "run_tool", return_value="DOES NOT VERIFY\n"):
             with self.assertRaisesRegex(ValueError, "no signing certificate"):
                 release.certificates(self.apk)
+
+    def test_certificate_output_excludes_source_stamp_and_public_keys(self):
+        output = ("Verifies\nSigner #1 certificate SHA-256 digest: " + "a" * 64 + "\r\n"
+                  "Signer #1 public key SHA-256 digest: " + "b" * 64 + "\n"
+                  "Source Stamp Signer certificate SHA-256 digest: " + "c" * 64 + "\n")
+        with mock.patch.object(release, "run_tool", return_value=output):
+            self.assertEqual(release.certificates(self.apk), ["a" * 64])
+
+    def test_v31_sdk_range_signers_are_recognized(self):
+        output = ("Signer (minSdkVersion=33, maxSdkVersion=2147483647) certificate SHA-256 digest: " + "A" * 64 + "\n"
+                  "Signer (minSdkVersion=28, maxSdkVersion=32) certificate SHA-256 digest: " + "a" * 64 + " \n")
+        with mock.patch.object(release, "run_tool", return_value=output):
+            self.assertEqual(release.certificates(self.apk), ["a" * 64])
+
+    def test_declared_build_tools_are_preferred_over_new_runner_tools(self):
+        for version in ("35.0.0", "36.1.0", "37.0.0"):
+            tool = self.root / "build-tools" / version / "apksigner"
+            tool.parent.mkdir(parents=True)
+            tool.write_text("#!/bin/sh\nexit 0\n")
+            tool.chmod(0o755)
+        with mock.patch.dict(os.environ, {"ANDROID_HOME": str(self.root)}, clear=True):
+            self.assertEqual(release.sdk_tool("apksigner"),
+                             str(self.root / "build-tools" / "35.0.0" / "apksigner"))
 
 
 if __name__ == "__main__":
