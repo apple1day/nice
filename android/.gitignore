@@ -5,4 +5,8 @@ local.properties
 *.iml
 *.jks
 *.keystore
+*.p12
+*.pfx
+__pycache__/
+*.pyc
 !/NiceVideos.apk

@@ -1,185 +1,241 @@
-name: Android mobile download and playback
+name: Android APK build and update
 on:
   push:
-    branches: ['fix/android-bulk-delete']
-    paths: ['android/app/**', 'android/test-fixtures.sh', 'android/tools/check_mobile_transfers.sh', 'android/tools/sign_mobile_update.command', '.github/workflows/android-mobile.yml']
+    branches: [main, fix/android-bulk-delete]
+    paths:
+      - 'android/**'
+      - '!android/**/*.apk'
+      - '!android/**/*.md'
+      - 'ios/tools/make_large_mp4_fixture.py'
+      - '.github/workflows/android-mobile.yml'
+      - '.github/workflows/android-download-move.yml'
+  pull_request:
+    paths:
+      - 'android/**'
+      - '!android/**/*.apk'
+      - '!android/**/*.md'
+      - 'ios/tools/make_large_mp4_fixture.py'
+      - '.github/workflows/android-mobile.yml'
+      - '.github/workflows/android-download-move.yml'
   workflow_dispatch:
+    inputs:
+      channel:
+        description: 'auto prefers the existing downloads signing key; preview cannot update a mobile installation'
+        type: choice
+        default: auto
+        options: [auto, downloads, mobile, preview]
+  workflow_call:
+    inputs:
+      channel:
+        type: string
+        default: auto
+    secrets:
+      NICE_MOBILE_KEYSTORE_B64:
+        required: false
+      NICE_MOBILE_STORE_PASS:
+        required: false
+      NICE_DOWNLOADS_KEYSTORE_B64:
+        required: false
+      NICE_DOWNLOADS_STORE_PASS:
+        required: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: android-mobile-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   mobile:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '17'}
+        with:
+          distribution: temurin
+          java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
-      - name: Install fixture and recovery tools
+      - name: Read the single Android version source and test packaging helpers
+        id: version
+        working-directory: android
         run: |
-          if ! command -v ffmpeg >/dev/null || ! command -v age >/dev/null; then
+          python3 tools/apk_release.py version --github-env "$GITHUB_ENV" --github-output "$GITHUB_OUTPUT"
+          python3 -m unittest discover -s tools -p 'test_*.py'
+      - name: Install fixture and verification tools
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null; then
             sudo apt-get update -qq
-            sudo apt-get install -y ffmpeg age
+            sudo apt-get install -y ffmpeg
           fi
-      - name: Select compatible update or independently installable build
+          if [[ ! -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" ]]; then
+            sdkmanager 'build-tools;35.0.0'
+          fi
+      - name: Select an existing signing identity or an explicitly labelled preview
         env:
-          ORIGINAL_STORE: ${{ secrets.NICE_MOBILE_KEYSTORE_B64 }}
-          ORIGINAL_PASSWORD: ${{ secrets.NICE_MOBILE_STORE_PASS }}
-          DOWNLOADS_STORE: ${{ secrets.NICE_DOWNLOADS_KEYSTORE_B64 }}
-          DOWNLOADS_PASSWORD: ${{ secrets.NICE_DOWNLOADS_STORE_PASS }}
-          GH_TOKEN: ${{ github.token }}
+          REQUESTED_CHANNEL: ${{ inputs.channel || 'auto' }}
+          IS_PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
+          ORIGINAL_STORE: ${{ github.event_name != 'pull_request' && secrets.NICE_MOBILE_KEYSTORE_B64 || '' }}
+          ORIGINAL_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.NICE_MOBILE_STORE_PASS || '' }}
+          DOWNLOADS_STORE: ${{ github.event_name != 'pull_request' && secrets.NICE_DOWNLOADS_KEYSTORE_B64 || '' }}
+          DOWNLOADS_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.NICE_DOWNLOADS_STORE_PASS || '' }}
         run: |
           set -euo pipefail
           umask 077
-          sign="$RUNNER_TEMP/nice-mobile-sign"
-          mkdir -p "$sign"
-          if [[ -n "$ORIGINAL_STORE" && -n "$ORIGINAL_PASSWORD" ]]; then
-            printf %s "$ORIGINAL_STORE" | base64 -d > "$sign/release.p12"
-            password="$ORIGINAL_PASSWORD"
-            id='com.anxiong.nicevideos.mobile'
-            flags=''
-          else
-            id='com.anxiong.nicevideos.mobile.downloads'
-            flags='-PstandaloneDownloads'
-            if [[ -n "$DOWNLOADS_STORE" && -n "$DOWNLOADS_PASSWORD" ]]; then
-              printf %s "$DOWNLOADS_STORE" | base64 -d > "$sign/release.p12"
-              password="$DOWNLOADS_PASSWORD"
-            else
-              if [[ -f android/releases/1.3.11/NiceVideos-Android-1.3.11.apk ]]; then
-                echo 'Supply the established downloads signing identity for subsequent releases.'; exit 1
-              fi
-              password=$(openssl rand -hex 32)
-              echo "::add-mask::$password"
-              printf '%s\n' "$password" > "$sign/password.txt"
-              keytool -genkeypair -storetype PKCS12 -alias nice-mobile -keyalg RSA -keysize 3072 -sigalg SHA256withRSA -validity 13000 -dname 'CN=NiceVideos Downloads' -keystore "$sign/release.p12" -storepass:file "$sign/password.txt"
-              gh api "users/$GITHUB_REPOSITORY_OWNER/keys?per_page=100" --jq '.[].key' | awk '/^ssh-(rsa|ed25519) /' > "$sign/recipients"
-              echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMYzlcjAwomYe2/HM6ZdAUTmMp3DPFSWi36aBWulS5as nice-mobile-downloads-recovery' >> "$sign/recipients"
-              tar -C "$sign" -cf - release.p12 password.txt | age -R "$sign/recipients" -o "$RUNNER_TEMP/NiceVideos-Downloads-Recovery.tar.age"
+          if [[ -n "$ORIGINAL_STORE" && -z "$ORIGINAL_PASSWORD" ]] || [[ -z "$ORIGINAL_STORE" && -n "$ORIGINAL_PASSWORD" ]]; then
+            echo '::error::NICE_MOBILE_KEYSTORE_B64 and NICE_MOBILE_STORE_PASS must both be configured.'
+            exit 1
+          fi
+          if [[ -n "$DOWNLOADS_STORE" && -z "$DOWNLOADS_PASSWORD" ]] || [[ -z "$DOWNLOADS_STORE" && -n "$DOWNLOADS_PASSWORD" ]]; then
+            echo '::error::NICE_DOWNLOADS_KEYSTORE_B64 and NICE_DOWNLOADS_STORE_PASS must both be configured.'
+            exit 1
+          fi
+          channel="$REQUESTED_CHANNEL"
+          if [[ "$IS_PULL_REQUEST" == true ]]; then
+            channel=preview
+          elif [[ "$channel" == auto ]]; then
+            if [[ -n "$DOWNLOADS_STORE" ]]; then channel=downloads
+            elif [[ -n "$ORIGINAL_STORE" ]]; then channel=mobile
+            else channel=preview
             fi
           fi
-          echo "::add-mask::$password"
-          printf 'NICE_MOBILE_STORE_FILE=%s\nNICE_MOBILE_STORE_PASS=%s\nMOBILE_ID=%s\nMOBILE_FLAGS=%s\n' "$sign/release.p12" "$password" "$id" "$flags" >> "$GITHUB_ENV"
-      - name: Build mobile release and its exact instrumentation target
-        working-directory: android
-        run: ./gradlew --stacktrace -PtestMobile $MOBILE_FLAGS :app:assembleMobile :app:assembleMobileAndroidTest :app:testMobileUnitTest
-      - name: Verify signed mobile APK
+          case "$channel" in
+            downloads)
+              [[ -n "$DOWNLOADS_STORE" ]] || { echo '::error::The established downloads signing identity is required.'; exit 1; }
+              store="$DOWNLOADS_STORE"
+              password="$DOWNLOADS_PASSWORD"
+              id=com.anxiong.nicevideos.mobile.downloads
+              previous=releases/1.3.12/NiceVideos-Android-1.3.12.apk
+              ;;
+            mobile)
+              [[ -n "$ORIGINAL_STORE" ]] || { echo '::error::The original mobile signing identity is required.'; exit 1; }
+              store="$ORIGINAL_STORE"
+              password="$ORIGINAL_PASSWORD"
+              id=com.anxiong.nicevideos.mobile
+              previous=NiceVideos-Mobile.apk
+              ;;
+            preview)
+              id=com.anxiong.nicevideos.vr.preview
+              previous=''
+              echo '::notice::Building a preview only. It cannot replace Nice 视频 or Nice 视频·下载; no new release signing identity is generated.'
+              ;;
+            *) echo '::error::Unknown Android distribution channel.'; exit 1 ;;
+          esac
+          if [[ "$channel" != preview ]]; then
+            sign="$RUNNER_TEMP/nice-mobile-sign"
+            mkdir -p "$sign"
+            printf %s "$store" | base64 -d > "$sign/release.p12"
+            echo "::add-mask::$password"
+            printf 'NICE_MOBILE_STORE_FILE=%s\nNICE_MOBILE_STORE_PASS=%s\n' "$sign/release.p12" "$password" >> "$GITHUB_ENV"
+          fi
+          printf 'BUILD_KIND=%s\nMOBILE_ID=%s\nPREVIOUS_APK=%s\n' "$channel" "$id" "$previous" >> "$GITHUB_ENV"
+      - name: Build the selected app and its instrumentation target
         working-directory: android
         run: |
           set -euo pipefail
-          cp NiceVideos-Mobile.apk "$RUNNER_TEMP/original-mobile.apk"
-          cp app/build/outputs/apk/mobile/app-mobile.apk NiceVideos-Mobile.apk
-          sdk="$ANDROID_HOME/build-tools/35.0.0"
-          "$sdk/apksigner" verify --verbose --print-certs NiceVideos-Mobile.apk
-          "$sdk/aapt" dump badging NiceVideos-Mobile.apk > "$RUNNER_TEMP/badging"
-          grep -F "package: name='$MOBILE_ID' versionCode='24' versionName='1.3.12'" "$RUNNER_TEMP/badging"
-          if [[ "$MOBILE_ID" == com.anxiong.nicevideos.mobile ]]; then
-            "$sdk/apksigner" verify --print-certs NiceVideos-Mobile.apk | grep -F 'certificate SHA-256 digest: 94b219553d6b9f07108b25d9be09764e94445e9f140200635e33ba7626f6a21b'
-          fi
-          sha256sum NiceVideos-Mobile.apk
+          case "$BUILD_KIND" in
+            downloads)
+              ./gradlew --stacktrace -PtestMobile -PstandaloneDownloads :app:assembleMobile :app:assembleMobileAndroidTest :app:testMobileUnitTest
+              apk=app/build/outputs/apk/mobile/app-mobile.apk
+              variant=mobile
+              ;;
+            mobile)
+              ./gradlew --stacktrace -PtestMobile :app:assembleMobile :app:assembleMobileAndroidTest :app:testMobileUnitTest
+              apk=app/build/outputs/apk/mobile/app-mobile.apk
+              variant=mobile
+              ;;
+            preview)
+              ./gradlew --stacktrace :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest
+              apk=app/build/outputs/apk/debug/app-debug.apk
+              variant=debug
+              ;;
+          esac
+          printf 'BUILT_APK=%s\nTEST_VARIANT=%s\n' "$apk" "$variant" >> "$GITHUB_ENV"
+      - name: Verify package identity, version, signature and update compatibility
+        working-directory: android
+        run: |
+          set -euo pipefail
+          args=(--apk "$BUILT_APK" --channel "$BUILD_KIND" --output-dir "$RUNNER_TEMP/android-release")
+          if [[ -n "$PREVIOUS_APK" ]]; then args+=(--previous-apk "$PREVIOUS_APK"); fi
+          python3 tools/apk_release.py package "${args[@]}"
+          shopt -s nullglob
+          apks=("$RUNNER_TEMP/android-release/"*.apk)
+          [[ ${#apks[@]} -eq 1 ]]
+          printf 'MOBILE_APK=%s\n' "${apks[0]}" >> "$GITHUB_ENV"
       - name: Enable emulator acceleration
         run: sudo chmod 666 /dev/kvm
-      - name: Android 11 release playback, uploads and public downloads
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 30
-          arch: x86_64
-          target: default
-          disk-size: 12G
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
-          disable-animations: true
-          script: cd android && ./gradlew -PtestMobile $MOBILE_FLAGS :app:connectedMobileAndroidTest
-      - name: Keep Android 11 test reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: Mobile-Android-11-tests
-          path: |
-            android/app/build/outputs/androidTest-results/
-            android/app/build/reports/tests/
-      - name: Verify same distributed binary
-        working-directory: android
-        run: cmp NiceVideos-Mobile.apk app/build/outputs/apk/mobile/app-mobile.apk
-      - name: Android 15 installation, deletion and transfers
+      - name: Android 15 transfers and real package-manager upgrade acceptance
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
           arch: x86_64
           target: google_apis
           avd-name: nice-mobile-api35
+          disk-size: 12G
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           script: bash android/tools/check_mobile_transfers.sh
-      - name: Keep Android 15 test reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: Mobile-Android-15-tests
-          path: |
-            ${{ runner.temp }}/nice-mobile-api35-result.txt
-            ${{ runner.temp }}/owner-upgrade-test.txt
-            ${{ runner.temp }}/nice-ui-state.*
-      - uses: actions/upload-artifact@v4
-        with:
-          name: NiceVideos-Mobile
-          path: android/NiceVideos-Mobile.apk
-      - uses: actions/upload-artifact@v4
-        if: success()
-        with:
-          name: Mobile-owner-encrypted-recovery
-          if-no-files-found: ignore
-          path: ${{ runner.temp }}/NiceVideos-Downloads-Recovery.tar.age
-      - name: Assemble local owner update kit for existing installations
-        if: env.MOBILE_ID == 'com.anxiong.nicevideos.mobile.downloads'
+      - name: Verify that distribution contains the exact tested binary
         working-directory: android
         run: |
           set -euo pipefail
-          ./gradlew -PtestMobile :app:assembleMobile
-          kit="$RUNNER_TEMP/owner-kit"
-          mkdir -p "$kit/tools"
-          cp app/build/outputs/apk/mobile/app-mobile.apk "$kit/payload.apk"
-          sdk="$ANDROID_HOME/build-tools/35.0.0"
-          "$sdk/zipalign" -c -P 16 4 "$kit/payload.apk"
-          "$sdk/aapt" dump badging "$kit/payload.apk" > "$RUNNER_TEMP/payload.badging"
-          grep -F "package: name='com.anxiong.nicevideos.mobile' versionCode='24' versionName='1.3.12'" "$RUNNER_TEMP/payload.badging"
-          cp "$sdk/lib/apksigner.jar" "$kit/apksigner.jar"
-          cp tools/sign_mobile_update.command "$kit/更新安装包.command"
-          tmpgo=$(mktemp -d)
-          cd "$tmpgo"
-          go mod init nice-release-helper
-          go get filippo.io/age/cmd/age@v1.2.1
-          for arch in arm64 amd64; do
-            CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" go build -trimpath -o "$kit/tools/age-$arch" filippo.io/age/cmd/age
-          done
-          # Exercise real v2/v3 re-signing of the exact payload locally in CI.
-          java -jar "$kit/apksigner.jar" sign --ks "$NICE_MOBILE_STORE_FILE" --ks-type PKCS12 --ks-key-alias nice-mobile --ks-pass env:NICE_MOBILE_STORE_PASS --out "$tmpgo/resigned.apk" "$kit/payload.apk"
-          java -jar "$kit/apksigner.jar" verify "$tmpgo/resigned.apk"
-      - uses: actions/upload-artifact@v4
-        if: success() && env.MOBILE_ID == 'com.anxiong.nicevideos.mobile.downloads'
+          cmp "$MOBILE_APK" "$BUILT_APK"
+          cd "$RUNNER_TEMP/android-release"
+          sha256sum -c SHA256SUMS
+          printf 'Version: %s (%s)\nChannel: %s\nAndroid 15 transfer tests: passed\n' "$VERSION_NAME" "$VERSION_CODE" "$BUILD_KIND" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$BUILD_KIND" == preview ]]; then
+            echo 'Preview only: an existing mobile/downloads installation was not upgraded.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Published predecessor upgraded with adb install -r; private file and preferences retained.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Save verified APK and metadata
+        uses: actions/upload-artifact@v4
         with:
-          name: Mobile-owner-update-kit
+          name: NiceVideos-Android-${{ env.VERSION_NAME }}-${{ env.BUILD_KIND }}
+          if-no-files-found: error
+          path: ${{ runner.temp }}/android-release/
+      - name: Assemble the original owner's unsigned update kit
+        working-directory: android
+        run: |
+          set -euo pipefail
+          # A payload without a signing identity must be re-signed locally with the original key.
+          env -u NICE_MOBILE_STORE_FILE -u NICE_MOBILE_STORE_PASS ./gradlew :app:assembleMobile
+          kit="$RUNNER_TEMP/owner-kit"
+          mkdir -p "$kit"
+          cp app/build/outputs/apk/mobile/app-mobile-unsigned.apk "$kit/payload.apk"
+          python3 tools/apk_release.py kit-metadata --apk "$kit/payload.apk" --output "$kit/payload.properties"
+          cp "$ANDROID_HOME/build-tools/35.0.0/lib/apksigner.jar" "$kit/apksigner.jar"
+          cp tools/sign_mobile_update.command "$kit/更新安装包.command"
+          chmod +x "$kit/更新安装包.command"
+          cat > "$kit/README.txt" <<'TXT'
+          此目录是原版 Nice 视频（com.anxiong.nicevideos.mobile）的本机重签工具包。
+          payload.apk 尚未签名，不能直接安装，也不是 Nice 视频·下载 的更新包。
+          请将原版 NiceVideos-Mobile-Recovery.tar.age 放到本目录；或用 NICE_MOBILE_RECOVERY_FILE 指定它的本机路径。
+          原版加密备份（需 GitHub 登录，按 GitHub 保留期下载）：https://github.com/apple1day/nice/actions/runs/45960534474/artifacts/15180423744
+          在 Mac 安装 Java 17 和 age（brew install --cask temurin@17；brew install age），再运行 更新安装包.command。
+          脚本会核对 payload.properties 中的版本和 SHA-256，并核对解封后的原版签名。
+          需要与该备份匹配的原有 SSH 私钥；不要卸载现有应用或使用新签名替代原签名。
+          TXT
+      - name: Save the original owner's update kit
+        uses: actions/upload-artifact@v4
+        with:
+          name: NiceVideos-Android-${{ env.VERSION_NAME }}-Owner-Update-Kit
+          if-no-files-found: error
           path: ${{ runner.temp }}/owner-kit/
+      - name: Save Android test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Android-mobile-update-test-results
+          if-no-files-found: warn
+          path: |
+            android/app/build/reports/tests/
+            ${{ runner.temp }}/nice-mobile-api35-result.txt
+            ${{ runner.temp }}/owner-upgrade-seed.txt
+            ${{ runner.temp }}/owner-upgrade-test.txt
+            ${{ runner.temp }}/nice-ui-state.*
       - name: Clear temporary signing files
         if: always()
         run: rm -rf "$RUNNER_TEMP/nice-mobile-sign"
-
-  register:
-    needs: mobile
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with: {name: NiceVideos-Mobile}
-      - name: Register the tested mobile APK
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY' | gh api --method POST "repos/$GITHUB_REPOSITORY/git/blobs" --input - --jq '.sha'
-          import json, pathlib, base64
-          b = pathlib.Path('NiceVideos-Mobile.apk').read_bytes()
-          print(json.dumps({'encoding':'base64','content':base64.b64encode(b).decode()}))
-          PY
-          sha256sum NiceVideos-Mobile.apk

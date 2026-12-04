@@ -16,30 +16,51 @@ diagnose() {
   adb logcat -d -t 120 'AndroidRuntime:E' 'ActivityTaskManager:E' 'MediaProvider:W' '*:S' >&2 || true
 }
 trap 'diagnose "$LINENO"' ERR
+# Match the backup helper's binary-safe shell-v2 transport. Unlike exec-out,
+# this propagates remote failures and keeps stderr out of the compared bytes.
+assert_remote_file() {
+  local remote="$1" expected="$2" owner="${3:-shell}" command capture
+  command="cat '$remote'"
+  if [[ "$owner" == app ]]; then command="run-as $package $command"; fi
+  capture="$work/device-copy.bin"
+  adb shell -T "$command" > "$capture"
+  if ! cmp "$expected" "$capture"; then
+    printf 'Binary mismatch reading %s (%s)\n' "$remote" "$owner" >&2
+    sha256sum "$expected" "$capture" >&2
+    wc -c "$expected" "$capture" >&2
+    od -An -tx1 -N32 "$expected" >&2
+    od -An -tx1 -N32 "$capture" >&2
+    cp "$expected" "$RUNNER_TEMP/nice-legacy-expected.bin"
+    cp "$capture" "$RUNNER_TEMP/nice-legacy-actual.bin"
+    return 1
+  fi
+}
 curl --fail --location --retry 3 --silent --show-error \
   'https://raw.githubusercontent.com/apple1day/nice/95d516f142b09c1d06cf0781d23c39b00ef6f894/android/NiceVideos.apk' -o "$work/old.apk"
 echo "fb5f880ab28b392a1797feb4dac314888880400aace985ede50e2d80440662d0  $work/old.apk" | sha256sum -c -
 adb uninstall "$package" >/dev/null 2>&1 || true
 adb install "$work/old.apk"
 echo "Downloading a video using the shipped 1.2.0 app"
-python3 tools/seed_upgrade_movie.py app/build/generated/playbackFixtures/moving-sbs.mp4 > "$work/old-movie"
+fixture="$work/upgrade-fixture.mp4"
+cp app/build/generated/playbackFixtures/moving-sbs.mp4 "$fixture"
+python3 tools/seed_upgrade_movie.py "$fixture" > "$work/old-movie"
 read -r movie disk job < "$work/old-movie"
 shared=/sdcard/Download/NiceVideos
-fixture=app/build/generated/playbackFixtures/moving-sbs.mp4
+assert_remote_file "$old_dir/$disk" "$fixture"
 echo "Exporting from the original installation without replacing the app or its files"
 adb shell -T "mkdir -p '$shared' && test ! -e '$shared/Upgrade test.mp4' && test ! -e '$shared/Upgrade test (1).mp4'"
 printf 'Original unrelated video' > "$work/occupied"
 adb push "$work/occupied" "$shared/Upgrade test.mp4"
-adb exec-out "run-as $package cat shared_prefs/video_library.xml" > "$work/original-library.xml"
-adb exec-out "run-as $package cat shared_prefs/video_positions.xml" > "$work/original-positions.xml"
+adb shell -T "run-as $package cat shared_prefs/video_library.xml" > "$work/original-library.xml"
+adb shell -T "run-as $package cat shared_prefs/video_positions.xml" > "$work/original-positions.xml"
 python3 tools/legacy_download_backup.py export
-adb exec-out "cat '$shared/Upgrade test (1).mp4'" | cmp "$fixture" -
+assert_remote_file "$shared/Upgrade test (1).mp4" "$fixture"
 python3 tools/legacy_download_backup.py export
-adb exec-out "cat '$shared/Upgrade test.mp4'" | cmp "$work/occupied" -
-adb exec-out "cat '$shared/Upgrade test (1).mp4'" | cmp "$fixture" -
+assert_remote_file "$shared/Upgrade test.mp4" "$work/occupied"
+assert_remote_file "$shared/Upgrade test (1).mp4" "$fixture"
 adb shell -T "test ! -e '$shared/Upgrade test (2).mp4'"
-adb exec-out "run-as $package cat shared_prefs/video_library.xml" | cmp "$work/original-library.xml" -
-adb exec-out "run-as $package cat shared_prefs/video_positions.xml" | cmp "$work/original-positions.xml" -
+assert_remote_file shared_prefs/video_library.xml "$work/original-library.xml" app
+assert_remote_file shared_prefs/video_positions.xml "$work/original-positions.xml" app
 echo "Verified the shared export, repeat export, occupied filename, and unchanged old catalog and bookmarks."
 adb shell -T "rm '$shared/Upgrade test.mp4' '$shared/Upgrade test (1).mp4'"
 echo "Checking that the VR player installs alongside the original app"
@@ -48,7 +69,7 @@ adb install -r NiceVideos-VR.apk
 adb shell am start -W -n "$vr_package/com.anxiong.nicevideos.MainActivity"
 adb shell pm path "$vr_package" | grep -q 'package:'
 adb shell pm path "$package" | grep -q 'package:'
-adb exec-out "run-as $package cat shared_prefs/video_library.xml" | cmp "$work/original-library.xml" -
+assert_remote_file shared_prefs/video_library.xml "$work/original-library.xml" app
 adb shell am force-stop "$vr_package"
 echo "Verifying the backup and restore of DownloadManager job $job"
 python3 tools/legacy_download_backup.py backup "$work/backup"
@@ -56,14 +77,14 @@ cmp "$fixture" "$work/backup/Movies/$disk"
 adb uninstall "$package"
 adb install app/build/outputs/apk/debug/app-debug.apk
 python3 tools/legacy_download_backup.py restore "$work/backup"
-adb exec-out "run-as $package cat files/legacy_download_restore/$disk" | cmp "$fixture" -
+assert_remote_file "files/legacy_download_restore/$disk" "$fixture" app
 adb shell am start -W -n "$package/com.anxiong.nicevideos.MainActivity"
 for ((attempt=0; attempt<45; attempt++)); do
   if adb shell -T "test -s '/sdcard/Download/NiceVideos/Upgrade test.mp4'" &&
      adb shell -T "run-as $package test ! -e files/legacy_download_restore/$disk"; then break; fi
   sleep 1
 done
-adb exec-out "cat '/sdcard/Download/NiceVideos/Upgrade test.mp4'" | cmp app/build/generated/playbackFixtures/moving-sbs.mp4 -
+assert_remote_file "$shared/Upgrade test.mp4" "$fixture"
 adb shell -T "run-as $package test ! -e files/legacy_download_restore/$disk"
 adb shell -T "test ! -e '$old_dir/$disk'"
 adb shell -T "run-as $package cat shared_prefs/video_positions.xml" | grep -q 12500
