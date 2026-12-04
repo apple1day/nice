@@ -53,6 +53,34 @@ go test -race ./...
 iOS 15 版通过 `bash ios15/check-files.sh` 验证文件策略、持久化及删除保护，再由 `iOS 15 video app` 工作流构建 Release。
 `Video uploads and file downloads` 工作流运行服务端全部测试与原有上传策略检查。
 
+## CI 实跑记录（2026-12-04）
+
+以下记录区分各工作流实际测试的提交；后续仅修改其他目录时，沿用该目录最近一次的实跑结果。
+完整版最终复验提交为 `7581b33760680d9ae921565e0b1c9010674c5068`，iOS 15 版本绑定与包信息检查提交为
+`949f146f4c606dfbd2917bc502f64864d21f6f76`。
+
+| 范围 | 结果 | 运行证据 |
+| --- | --- | --- |
+| Go 服务端及原上传策略 | `go test -race ./...` 与上传兼容检查均通过 | [文件/上传 CI](https://github.com/apple1day/nice/actions/runs/47315388884) |
+| 完整版 iOS XCTest / UI 测试 | 455 个唯一用例全部通过，0 失败、0 跳过；VR 段 64 个，剩余 App/UI 391 个 | [iOS CI](https://github.com/apple1day/nice/actions/runs/47315388826) |
+| 完整版 iPhone Release 与 IPA | 通过，已生成待本地签名的 iPhone IPA | [iPhone IPA job](https://github.com/apple1day/nice/actions/runs/47315388826/job/144980982008) |
+| iOS 15 | 视频、索引与文件存储检查通过，Release 编译通过；实际包核验为 `com.anxiong.nicevideos15 1.1 (2)` | [iOS 15 CI](https://github.com/apple1day/nice/actions/runs/47313509725) |
+| Android APK、播放及历史升级 | 通过 | [Android 播放 CI](https://github.com/apple1day/nice/actions/runs/47311563247) |
+| Android APK 构建与更新 | 通过 | [Android 更新 CI](https://github.com/apple1day/nice/actions/runs/47311563322) |
+| 经典版归档 APK 与 USB 导出 | 通过，包含 4 项复制脚本回归及模拟器兼容验收 | [经典版 CI](https://github.com/apple1day/nice/actions/runs/47312101392) |
+
+首次整合的完整原始日志记录了 455 个唯一用例，其中 454 通过，唯一失败为全景回正按钮的 XCTest 自动滚动。
+该用例已改为复用单次点击 helper；进入 VR、回正、打开设置三个动作分别断言目标点击次数为 1，
+原双眼 RGB 阈值、平移方向及两相位动画验收保留。首次运行中，新增文件库 14 项存储测试与 1 项 UI 测试、
+原 8 项单次动作测试和 2 项延迟反馈 UI 回归全部通过。
+
+最终复验的完整 `vr-motion.log` 与 `xcode-tests.log` 已再次逐项核对：455 个用例均通过，无重复用例、
+无开始后缺少最终结果的用例。文件库 14 项存储测试与 1 项 UI 测试、8 项单次动作测试、2 项延迟反馈回归再次全部通过；
+全景平移/回正用例通过（37.334 秒），原双眼画面与运动条件得到实际验证。
+[完整测试结果与原始日志](https://github.com/apple1day/nice/actions/runs/47315388826/artifacts/15832548614)。
+本轮 [iPhone IPA 产物](https://github.com/apple1day/nice/actions/runs/47315388826/artifacts/15830363347)
+包含 `NiceVideos-iOS-1.3.14-26-unsigned.ipa`，已完成压缩包完整性检查，安装前需要本地签名。
+
 自动化通过不能代替上述实际局域网操作。尤其需要在目标 iPhone 上确认系统支持的图片格式、断网重试和进程被系统终止后的体验。
 原 iPhone 14 大体积 8K SBS 播放验收仍见 [1.3.13 播放验收](ios/PLAYBACK_ACCEPTANCE_1.3.13.md)。
 
