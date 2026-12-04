@@ -37,4 +37,18 @@ jobs:
         run: |
           command -v xcodegen >/dev/null || brew install xcodegen
           xcodegen generate
-          xcodebuild -quiet -project NiceVideos15.xcodeproj -scheme NiceVideos15 -configuration Release -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
+          xcodebuild -quiet -project NiceVideos15.xcodeproj -scheme NiceVideos15 -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/nicevideos15-build" CODE_SIGNING_ALLOWED=NO build
+      - name: Verify the built app version and bundle identifier
+        run: |
+          xcodebuild -project NiceVideos15.xcodeproj -scheme NiceVideos15 -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/nicevideos15-build" CODE_SIGNING_ALLOWED=NO -showBuildSettings -json > "$RUNNER_TEMP/nicevideos15-settings.json"
+          python3 - "$RUNNER_TEMP/nicevideos15-settings.json" <<'PY'
+          import json, pathlib, plistlib, sys
+          settings = next(entry["buildSettings"] for entry in json.loads(pathlib.Path(sys.argv[1]).read_text()) if entry["target"] == "NiceVideos15")
+          path = pathlib.Path(settings["TARGET_BUILD_DIR"]) / settings["INFOPLIST_PATH"]
+          with path.open("rb") as source:
+              info = plistlib.load(source)
+          for key, setting in {"CFBundleShortVersionString": "MARKETING_VERSION", "CFBundleVersion": "CURRENT_PROJECT_VERSION", "CFBundleIdentifier": "PRODUCT_BUNDLE_IDENTIFIER"}.items():
+              if info.get(key) != settings[setting]:
+                  raise SystemExit(f"Built {key}={info.get(key)!r}, expected {settings[setting]!r}")
+          print(f"Verified {info['CFBundleIdentifier']} {info['CFBundleShortVersionString']} ({info['CFBundleVersion']})")
+          PY
