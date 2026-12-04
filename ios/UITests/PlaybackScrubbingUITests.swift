@@ -35,7 +35,7 @@ import XCTest
     }
 
     func testPausedPlaybackRemainsPausedAfterDragging() throws {
-        tapTransport("togglePlaybackButton", expecting: "Pause should reach the playback model") {
+        try tapTransport("togglePlaybackButton", expecting: "Pause should reach the playback model") {
             self.element("uiTestPlaybackPhase").label == "paused"
         }
         let target = try dragProgress(from: 0.30, to: 0.62, phase: "paused")
@@ -44,7 +44,7 @@ import XCTest
     }
 
     func testSBSFormatSwitchKeepsPausedPositionAndExitsFullscreen() throws {
-        tapTransport("togglePlaybackButton", expecting: "Pause before changing the video format") {
+        try tapTransport("togglePlaybackButton", expecting: "Pause before changing the video format") {
             self.element("uiTestPlaybackPhase").label == "paused"
         }
         let pausedAt = try number("uiTestPlaybackSeconds")
@@ -71,7 +71,7 @@ import XCTest
 
     func testFullscreenLandscapeAndNextVideoKeepDraggingAvailable() throws {
         let fullscreen = app.buttons["toggleFullscreenButton"]
-        tapTransport("toggleFullscreenButton", expecting: "The production player should enter fullscreen") {
+        try tapTransport("toggleFullscreenButton", expecting: "The production player should enter fullscreen") {
             fullscreen.exists && fullscreen.value as? String == "全屏"
         }
         _ = try dragProgress(from: 0.32, to: 0.68, phase: "playing")
@@ -90,6 +90,57 @@ import XCTest
                 && self.element("uiTestPlaybackPhase").label == "playing"
         }
         _ = try dragProgress(from: 0.30, to: 0.73, phase: "playing")
+    }
+
+    func testDelayedPauseAndResumeFeedbackDoesNotRepeatTouches() throws {
+        // Hide the result for longer than both old retry windows (2s / 3s).
+        // The production view still receives real touches with its normal HUD
+        // deadline; only the test's observation of completion is delayed.
+        for phase in ["paused", "playing"] {
+            let taps = try tapTransport("togglePlaybackButton", expecting: "Reach \(phase) with one touch",
+                                        observationDelay: 3.5) {
+                self.element("uiTestPlaybackPhase").label == phase
+            }
+            XCTAssertEqual(taps, 1, "Delayed feedback must not toggle playback a second time")
+            let tick = try integer("uiTestTickCount")
+            waitUntil("Decoder updates should continue after the control action") {
+                (Int(self.element("uiTestTickCount").label) ?? -1) >= tick + 3
+            }
+            XCTAssertEqual(element("uiTestPlaybackPhase").label, phase)
+        }
+    }
+
+    func testDelayedFullscreenAndVRFeedbackDoesNotRepeatTouches() throws {
+        // A paused player keeps its HUD visible under the production policy.
+        // This lets delayed AX observations verify format/fullscreen values
+        // without relying on hidden controls remaining in the AX tree.
+        try tapTransport("togglePlaybackButton", expecting: "Pause before delayed format feedback") {
+            self.element("uiTestPlaybackPhase").label == "paused"
+        }
+        let pausedAt = try number("uiTestPlaybackSeconds")
+        let fullscreen = app.buttons["toggleFullscreenButton"]
+        for state in ["全屏", "普通"] {
+            let taps = try tapTransport("toggleFullscreenButton", expecting: "Reach \(state) with one touch",
+                                        observationDelay: 3.5) {
+                fullscreen.exists && fullscreen.value as? String == state
+            }
+            XCTAssertEqual(taps, 1, "Delayed feedback must not reverse the fullscreen action")
+            XCTAssertEqual(fullscreen.value as? String, state)
+        }
+
+        let formats = app.buttons["videoFormatButton"]
+        let settings = app.navigationBars["VR 设置"]
+        let taps = try tapTransport("videoFormatButton", expecting: "Enter VR without opening its settings",
+                                    observationDelay: 3.5) {
+            formats.exists && formats.value as? String == "360° · 左右 SBS · 双眼"
+        }
+        XCTAssertEqual(taps, 1, "A second format tap would open VR settings")
+        XCTAssertFalse(settings.exists, "Entering VR must not also present the settings sheet")
+        XCTAssertEqual(element("uiTestPlaybackPhase").label, "paused")
+        XCTAssertEqual(try number("uiTestPlaybackSeconds"), pausedAt, accuracy: 0.01)
+        XCTAssertEqual(try integer("uiTestAttachCount"), 1)
+        XCTAssertEqual(try integer("uiTestLoadCount"), 1)
+        XCTAssertEqual(try integer("uiTestStopCount"), 0)
     }
 
     @discardableResult
@@ -156,30 +207,13 @@ import XCTest
         return snapshot.frame
     }
 
+    @discardableResult
     private func tapTransport(_ identifier: String, expecting message: String,
-                              file: StaticString = #filePath, line: UInt = #line,
-                              _ completed: @escaping () -> Bool) {
-        let surface = element("playbackSurfaceToggle")
-        let button = app.buttons[identifier]
-        let bounds = app.frame
-        let origin = app.coordinate(withNormalizedOffset: .zero)
-        for _ in 0..<3 {
-            if completed() { return }
-            // Renew the four-second overlay deadline, then take one snapshot
-            // of this button. Resolving a separate slider first can use up
-            // the entire deadline on a busy simulator.
-            surface.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.95)).tap()
-            guard button.exists, let snapshot = try? button.snapshot(), snapshot.isEnabled else { continue }
-            let frame = snapshot.frame
-            guard !frame.isEmpty, frame.midX.isFinite, frame.midY.isFinite,
-                  bounds.contains(CGPoint(x: frame.midX, y: frame.midY)) else { continue }
-            // Use the observed screen point directly. XCUIElement.tap() would
-            // ask AX to calculate a hit point again on a disappearing element.
-            origin.withOffset(CGVector(dx: frame.midX - bounds.minX, dy: frame.midY - bounds.minY)).tap()
-            let result = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in completed() }, object: nil)
-            if XCTWaiter.wait(for: [result], timeout: 2) == .completed { return }
-        }
-        waitUntil(message, file: file, line: line, completed)
+                              observationDelay: TimeInterval = 0,
+                              _ completed: @escaping () -> Bool) throws -> Int {
+        try PlaybackControlTap.perform(in: app, button: app.buttons[identifier],
+                                       surface: element("playbackSurfaceToggle"), expecting: message,
+                                       observationDelay: observationDelay, until: completed)
     }
 
     private func element(_ identifier: String) -> XCUIElement {

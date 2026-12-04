@@ -58,20 +58,14 @@ final class MovingMovieUITests: XCTestCase {
         try require(surface.waitForExistence(timeout: 15), app.debugDescription)
         let format = app.buttons["videoFormatButton"]
         func tapControl(_ button: XCUIElement, until result: @escaping () -> Bool) throws {
-            for _ in 0..<3 {
-                if result() { return }
-                // A hidden SwiftUI control can still appear in an AX snapshot.
-                // Give the transport a fresh visible interval before touching it.
-                revealControls(surface)
-                guard button.waitForExistence(timeout: 2) else { continue }
-                button.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-                let changed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in result() }, object: nil)
-                if XCTWaiter.wait(for: [changed], timeout: 3) == .completed { return }
-            }
-            throw MotionFailure("Control action did not take effect: " + button.debugDescription)
+            try PlaybackControlTap.perform(in: app, button: button, surface: surface,
+                                           expecting: "Large-movie control action did not take effect",
+                                           until: result)
         }
         func checkMotion(_ mode: String) throws {
-            if format.exists {
+            // Hidden SwiftUI controls can remain in an accessibility snapshot.
+            // Only hide a HUD that is actually accepting touches.
+            if format.exists && format.isHittable {
                 surface.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.23)).tap()
             }
             try assertChangingEyes(in: app, surface: surface, mode: mode)
