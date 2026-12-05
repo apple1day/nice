@@ -171,6 +171,7 @@ struct MediaBatchChecks {
         try await checkOldServerAndAddressChange()
         try await checkFilesPageInterfaces()
         try await checkVersionedAndLegacyFiles()
+        try await checkDeferredRefreshAfterSingleCancel()
         print("MediaBatchChecks passed")
     }
 
@@ -401,6 +402,38 @@ struct MediaBatchChecks {
             confirmedConnection: legacy.store.fileLibrary.connectionID)
         try expect(await legacy.transport.deletes().isEmpty,
                    "combined remote deletion also refuses unversioned copies until redownloaded")
+    }
+
+
+    private static func checkDeferredRefreshAfterSingleCancel() async throws {
+        let fixture = try BatchFixture()
+        defer { fixture.cleanup() }
+        try await fixture.load(videos: [], files: [image])
+        let model = fixture.store.fileLibrary
+        let before = await fixture.transport.dataRequests.filter { $0.url?.path == "/api/files" }.count
+        var refreshWasQueued = false
+        await fixture.transport.observeNextDownload { _ in
+            let completedImmediately = await model.refresh(base: fixture.base)
+            await MainActor.run {
+                refreshWasQueued = !completedImmediately
+                model.cancel()
+            }
+        }
+        model.download(image, base: fixture.base)
+        var refreshed = false
+        for _ in 0..<200 {
+            let count = await fixture.transport.dataRequests.filter { $0.url?.path == "/api/files" }.count
+            if count == before + 1 && !model.loading && model.activeID == nil {
+                refreshed = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        try expect(refreshWasQueued && refreshed && model.catalogReady && model.canStartMediaBatch,
+                   "cancelling an ordinary single download resumes its deferred catalog refresh")
+        let remaining = try await fixture.storage.scan()
+        try expect(remaining.isEmpty && model.local.isEmpty && model.pendingImageCount == 1,
+                   "cancelled single download leaves no saved copy after the deferred refresh")
     }
 
 }

@@ -501,6 +501,7 @@ final class URLSessionMediaTransport: MediaTransport {
         }
         guard !batchLocked else { message = "请在下载页停止后续视频和图片"; return }
         cancelTransfer()
+        resumeRefreshIfNeeded()
     }
 
     private func cancelTransfer() {
@@ -513,7 +514,6 @@ final class URLSessionMediaTransport: MediaTransport {
         progress = 0
         if let name = name { failures[name] = "已取消，可重新下载" }
         message = "已取消下载"
-        resumeRefreshIfNeeded()
     }
 
     func remove(_ record: StoredFile) async -> Bool {
