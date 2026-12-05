@@ -3,11 +3,23 @@ on:
   pull_request:
     paths:
       - 'ios15/**'
+      - 'ios/Branding/nice-logo.webp'
+      - 'ios/tools/render_app_icon.swift'
+      - 'refresh.sh'
+      - 'tools/**'
+      - 'ios/refresh-signing.sh'
+      - 'open-ios15.command'
       - '.github/workflows/ios15.yml'
   push:
     branches: [main]
     paths:
       - 'ios15/**'
+      - 'ios/Branding/nice-logo.webp'
+      - 'ios/tools/render_app_icon.swift'
+      - 'refresh.sh'
+      - 'tools/**'
+      - 'ios/refresh-signing.sh'
+      - 'open-ios15.command'
       - '.github/workflows/ios15.yml'
 permissions:
   contents: read
@@ -20,6 +32,10 @@ jobs:
         working-directory: ios15
     steps:
       - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: command -v xcodegen >/dev/null || brew install xcodegen
+      - name: Check signing selection, profile backup and project preservation
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s ../tools -p 'test_*.py' -v
       - name: Check download compatibility and deletion safeguards
         run: |
           xcrun swiftc -target "$(uname -m)-apple-macosx13.0" -parse-as-library Sources/VideoFiles.swift Tests/VideoFilesChecks.swift -o "$RUNNER_TEMP/video-files-checks"
@@ -35,10 +51,11 @@ jobs:
       - name: Build Release for iPhone with the iOS 15 deployment target
         if: ${{ !cancelled() }}
         run: |
-          command -v xcodegen >/dev/null || brew install xcodegen
-          xcodegen generate
+          bash setup.sh
+          # Verify direct XcodeGen/build users also get the icon from preBuildScripts.
+          rm Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png
           xcodebuild -quiet -project NiceVideos15.xcodeproj -scheme NiceVideos15 -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/nicevideos15-build" CODE_SIGNING_ALLOWED=NO build
-      - name: Verify the built app version and bundle identifier
+      - name: Verify the built app version, bundle identifier and iPhone/iPad icon
         run: |
           xcodebuild -project NiceVideos15.xcodeproj -scheme NiceVideos15 -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/nicevideos15-build" CODE_SIGNING_ALLOWED=NO -showBuildSettings -json > "$RUNNER_TEMP/nicevideos15-settings.json"
           python3 - "$RUNNER_TEMP/nicevideos15-settings.json" <<'PY'
@@ -50,5 +67,13 @@ jobs:
           for key, setting in {"CFBundleShortVersionString": "MARKETING_VERSION", "CFBundleVersion": "CURRENT_PROJECT_VERSION", "CFBundleIdentifier": "PRODUCT_BUNDLE_IDENTIFIER"}.items():
               if info.get(key) != settings[setting]:
                   raise SystemExit(f"Built {key}={info.get(key)!r}, expected {settings[setting]!r}")
+          for key in ("CFBundleIcons", "CFBundleIcons~ipad"):
+              icon = info.get(key, {}).get("CFBundlePrimaryIcon", {})
+              if icon.get("CFBundleIconName") != "AppIcon" or not icon.get("CFBundleIconFiles"):
+                  raise SystemExit(f"Missing compiled iPhone/iPad AppIcon: {key}={icon!r}")
+          if info.get("MinimumOSVersion") != "15.0":
+              raise SystemExit(f"Unexpected minimum iOS version: {info.get('MinimumOSVersion')!r}")
+          if not (path.parent / "Assets.car").is_file():
+              raise SystemExit("Compiled asset catalog is missing")
           print(f"Verified {info['CFBundleIdentifier']} {info['CFBundleShortVersionString']} ({info['CFBundleVersion']})")
           PY

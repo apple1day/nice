@@ -8,6 +8,7 @@ On macOS, workspace XML is parsed by libxml2, NOT Python's optional pyexpat.
 import argparse
 import datetime
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -225,6 +226,16 @@ def prepare(root, output):
         print("将保留各配置的 Bundle ID、Team 和签名设置。")
         for error in source_errors(root, project):
             print("修复前：" + error)
+    # The shared renewal entry point can explicitly persist its selected identity.
+    overrides = {key: value for key, value in {
+        "DEVELOPMENT_TEAM": os.getenv("NICEVIDEOS_SIGNING_TEAM"),
+        "PRODUCT_BUNDLE_IDENTIFIER": os.getenv("NICEVIDEOS_SIGNING_BUNDLE"),
+    }.items() if value}
+    if overrides:
+        settings = spec.setdefault("targets", {}).setdefault("NiceVideos", {}).setdefault("settings", {})
+        settings.setdefault("base", {}).update(overrides)
+        for values in settings.get("configs", {}).values():
+            values.update(overrides)
     output.write_text(json.dumps(spec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 

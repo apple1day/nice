@@ -24,17 +24,17 @@
 | 要运行的 App | 启动命令（首次或更新工程后） | 在 Xcode 选择的 Scheme |
 | --- | --- | --- |
 | iOS 17+ 完整版，含 VR 播放 | `./open-ios.command` | `NiceVideos` |
-| iOS 15+ 精简版，含视频及文件下载和本地管理 | `./open-ios15.command` | `NiceVideos15` |
+| iOS 15+ 精简版，含视频下载、本地导入/播放、左滑删除和文件管理 | `./open-ios15.command` | `NiceVideos15` |
 
 Xcode 打开后，在顶部选中表中的 Scheme 和目标 iPhone 或模拟器，按 **⌘R** 编译并运行。首次在真机运行时，到对应 App target 的 **Signing & Capabilities → Team** 选择自己的开发团队。
 
 ### 首次准备
 
-在 Mac 上安装并打开一次 Xcode，完成组件安装。两版都用 XcodeGen 生成工程，完整版还用 CocoaPods 安装 MobileVLCKit，并调用 `python3`。已安装 Homebrew 时，按要运行的版本执行一条命令。
+在 Mac 上安装并打开一次 Xcode，完成组件安装。两版都用 XcodeGen 生成工程，并用 `python3` 保留本地签名配置；完整版还用 CocoaPods 安装 MobileVLCKit。已安装 Homebrew 时，按要运行的版本执行一条命令。
 
 | 使用场景 | 安装命令 |
 | --- | --- |
-| 只用 iOS 15 精简版 | `brew install xcodegen` |
+| 只用 iOS 15 精简版 | `brew install xcodegen`（另用 `python3 --version` 确认 Python 3 可用） |
 | 用完整版，或两个版本都用 | `brew install xcodegen cocoapods`（另用 `python3 --version` 确认 Python 3 可用） |
 
 ### 生成工程并打开 Xcode
@@ -55,10 +55,11 @@ bash ios/repair-project.sh
 
 **iOS 15+ 精简版** · [open-ios15.command](./open-ios15.command)
 
-启动器在 `ios15` 目录生成并打开独立工程。以下命令可以直接从仓库根目录执行。重新生成后，如果 Xcode 提示缺少签名团队，在 `NiceVideos15` target 中重新选择 Team。
+启动器在 `ios15` 目录准备 nice 图标、保留已有 Team / Bundle ID 并重新生成独立工程。以下命令可以直接从仓库根目录执行。首次生成时，在 `NiceVideos15` target 中选择 Team。
 
 ```bash
-(cd ios15 && xcodegen generate && open NiceVideos15.xcodeproj)
+bash ios15/setup.sh
+open ios15/NiceVideos15.xcodeproj
 ```
 
 ### 日常重新打开已生成的工程
@@ -69,3 +70,48 @@ bash ios/repair-project.sh
 | --- | --- |
 | iOS 17+ 完整版 | `open ios/NiceVideos.xcworkspace` |
 | iOS 15+ 精简版 | `open ios15/NiceVideos15.xcodeproj` |
+
+## 两个 iOS 版本的签名续期
+
+在仓库根目录执行，先按 **⌘Q 完全退出 Xcode**。根目录 `refresh.sh` 默认覆盖两个独立版本：
+
+| 版本参数 | App / Scheme | 默认 Bundle ID | 可安装的系统 |
+| --- | --- | --- | --- |
+| `--variant ios` | NiceVideos | `com.anxiong.nicevideos` | iOS 17+ |
+| `--variant ios15` | NiceVideos15 | `com.anxiong.nicevideos15` | iOS 15+ |
+| `--variant all`（默认） | 两个版本分别处理 | 分别读取原工程配置 | 按每版要求选择设备 |
+
+**重置两版缓存，然后在 Xcode 运行：**
+
+```sh
+sh refresh.sh
+```
+
+脚本只移动明确匹配所选 App 或其子 Bundle ID 的描述文件，备份到桌面的 `NiceVideos-Profiles-*` 目录，并输出恢复命令。这一步尚未重新签名或安装；按照输出分别打开两个工程并按 ⌘R。
+
+**自动重新编译、签名并覆盖安装：**
+
+```sh
+# 两个版本安装到同一台兼容的手机；只有一台兼容设备时自动选择
+sh refresh.sh --renew
+
+# 仅更新 iOS 15 版
+sh refresh.sh --variant ios15 --renew
+
+# 多台设备时，为两个版本分别指定真机；UDID 会在脚本输出中列出
+sh refresh.sh --renew --device-ios '完整版手机UDID' --device-ios15 'iOS15版手机UDID'
+```
+
+Team 和 Bundle ID 默认从已有 Xcode 工程读取，重新生成工程时保留。首次没有 Team 时，在命令后加 `--team '你的TeamID'`；两版使用不同团队时分别加 `--team-ios`、`--team-ios15`。仅连接 iOS 15/16 手机时使用 `--variant ios15`。向 iOS 15/16 手机安装需要 `brew install ios-deploy`，iOS 17+ 使用 Xcode 自带的 `devicectl`；仅续签 iOS 15 版不需要 CocoaPods。
+
+每版使用独立的新构建目录，核验签名与目标设备后覆盖安装，并报告 `embedded.mobileprovision` 中的实际到期时间、剩余天数及是否延长。若 Apple/Xcode 仍返回原到期时间，脚本会明确显示“未延长”。覆盖安装会保留同一 Team / Bundle ID 下的本地数据，脚本不会先卸载应用。
+
+**预览或恢复：**
+
+```sh
+sh refresh.sh --dry-run
+sh refresh.sh --restore "$HOME/Desktop/脚本输出的NiceVideos-Profiles备份目录"
+sh refresh.sh --help
+```
+
+恢复保留备份且不覆盖 Xcode 已重新下载的同名描述文件。原入口 `ios/refresh-signing.sh` 继续可用，默认只处理完整版并复用同一实现。

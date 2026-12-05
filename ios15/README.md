@@ -1,6 +1,7 @@
 # NiceVideos 15
 
 独立 iOS 15.0+ 精简工程，不影响 ios/ 原工程。默认服务器 http://192.168.168.2:8106，可修改。
+1.2（构建 3）接入与完整版一致的 nice 图标；“本地视频”页支持查看已下载视频、从“文件”导入视频、点击播放，以及左滑删除单个本地视频。
 1.1（构建 2）新增“文件”页，下载图片、文档、压缩包等服务器普通文件。与视频页共用服务器地址。
 视频继续使用现有 GET /api/videos 和 downloadUrl；文件页使用 GET /api/files 与 /api/file-download/{文件名}。遇到旧服务器的 404 会提示更新视频服务。
 下载为前台任务，校验 HTTP 200、同源下载地址及准确文件大小；文件页显示进度并提供取消、失败后重新下载。视频与文件分别保存于 Documents/Downloads 和 Documents/Files，支持 Files 文件共享。
@@ -10,15 +11,45 @@
 独立 Bundle ID com.anxiong.nicevideos15，与原版可同时安装，不共享下载。
 
 ## 构建
-在 Mac 安装 Xcode 和 XcodeGen（brew install xcodegen），执行：
+在 Mac 安装 Xcode 和 XcodeGen（brew install xcodegen），确认 `python3 --version` 可用，在仓库根目录执行：
 ```sh
-cd ios15
-xcodegen generate
-open NiceVideos15.xcodeproj
+bash ios15/setup.sh
+open ios15/NiceVideos15.xcodeproj
 ```
-在 Signing & Capabilities 选择自己的 Team，连接 iOS 15.8.4 真机并 Run。
+首次在 Signing & Capabilities 选择自己的 Team，连接 iOS 15.0+ 真机并 Run。之后可双击仓库根目录的 `open-ios15.command`，自动保留已有签名设置并更新工程。
 
 `Info.plist` 和 `NiceVideos15.xcodeproj` 由 XcodeGen 生成并已忽略；修改应用信息请编辑 `project.yml`，版本会写入生成项目。
+
+## 图标与应用信息
+
+应用名称仍是 **NiceVideos 15**，Bundle ID 仍是 `com.anxiong.nicevideos15`。图标复用仓库现有的 `ios/Branding/nice-logo.webp`，不需要手动拖图片：`setup.sh` 和工程构建前脚本都会生成 1024 × 1024 的不透明 PNG，并由 AppIcon 资源编译为 iPhone / iPad 图标。生成图片不重复提交到 Git。
+
+拉取更新后重新运行 `open-ios15.command` 并覆盖安装，即可更新应用信息和图标。保留原 Team 和 Bundle ID，已有下载可以继续使用。
+
+## 本地视频查看与单个删除
+
+1. 打开底部 **本地视频**。列表显示视频名称、大小、数量和总占用，已下载的视频会自动出现；离线也能使用。
+2. 点击 **从文件导入视频**，选择“文件”App、iCloud Drive 或文件提供方中的视频。App 会复制到自己的 `Documents/Downloads`，保留来源文件；同名文件自动加 `(2)` 等后缀。
+3. 点击视频行播放，顶部可以关闭，播放页继续支持“待删除”标记。格式或编码不被系统支持时会显示原因，文件仍然保留。
+4. 在列表中**向左滑动 → 删除 → 确认**，只删除选中的手机本地副本。删除成功后数量、占用和待删除标记同步更新；从服务器下载的视频可重新下载。
+
+通过 Finder / “文件”App 手动管理时，将视频放在 **NiceVideos 15 / Downloads** 中，回到 App 或下拉列表刷新。列表忽略普通文档、目录和未完成的临时副本。iOS 15 版使用系统 AVKit 播放，支持下载/导入的扩展名不代表其中所有视频编码都能播放。
+
+## 签名续签
+
+在仓库根目录运行；先完全退出 Xcode：
+
+```sh
+# 只续签、覆盖安装 iOS 15 版（保留本地下载）
+sh refresh.sh --variant ios15 --renew
+
+# 仅备份并重置 iOS 15 的描述文件缓存，之后自行在 Xcode Run
+sh refresh.sh --variant ios15
+```
+
+脚本优先读取原工程的 Team 和 Bundle ID。首次配置可以加 `--team '你的TeamID'`；多台手机连接时加 `--device '脚本列出的UDID'`。安装到 iOS 15/16 设备需要 `brew install ios-deploy`；在 iOS 17+ 设备上安装此精简版则使用 Xcode 的 `devicectl`。
+
+不加 `--variant` 时默认同时处理完整版与 iOS 15 版。完整选项和双设备示例见 [根目录续签说明](../README.md#两个-ios-版本的签名续期)。每版都会报告签名包的实际到期时间与剩余天数；清理缓存不保证 Apple 延长有效期。
 
 ## 自动回归与验收
 
@@ -36,3 +67,6 @@ open NiceVideos15.xcodeproj
 | 本地删除 | 点击删除先确认；取消不改文件；确认后本地列表与图片页同步，服务端文件仍存在；旧删除确认不能删除重下的较新副本。 |
 | 重启/旧服务 | 完成下载后杀进程并重启，文件可查看/删除；未完成任务不显示为已完成；旧服务返回 404 时明确提示升级。 |
 | 视频回归 | 原下载、AVKit 播放、删除标记/清理和文件共享行为保持可用，文件页删除不影响 Downloads。 |
+| 本地查看/导入 | 断网打开“本地视频”并播放已下载内容；从“文件”导入本地及 iCloud 视频；同名导入得到不同副本；重启后仍可查看。 |
+| 左滑删除 | 左滑后取消不改文件；确认仅删除当前视频，来源文件保留；数量/占用/标记同步，远程下载按钮恢复；确认期间同名文件被替换时拒绝旧删除并刷新。 |
+| 图标/签名 | 覆盖安装后主屏幕显示 nice 图标和 NiceVideos 15 名称；保留原 Team/Bundle ID；脚本能区分两个版本并分别显示实际到期时间。 |

@@ -53,7 +53,56 @@ struct VideoStateChecks {
         try expect(catalog.downloadedNames.isEmpty && catalog.pendingBytes == catalogBytes, "deletion reconciles the download index")
         try expect(catalogListUpdates == 0, "file and progress changes never republish the remote catalog list")
         try await checkMarks(complete: complete)
+        try await checkSingleDeletion()
         print("VideoStateChecks passed")
+    }
+
+    @MainActor
+    private static func checkSingleDeletion() async throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "NiceVideos15.SingleDeletion." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer {
+            try? fm.removeItem(at: folder)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let firstURL = folder.appendingPathComponent("a.mp4")
+        let secondURL = folder.appendingPathComponent("b.mov")
+        try Data(repeating: 0x80, count: 11).write(to: firstURL)
+        try Data(repeating: 0x81, count: 22).write(to: secondURL)
+        let store = Store(files: VideoFiles(folder: folder), markSuiteName: suite)
+        await store.scan()
+        let first = store.library.byName["a.mp4"]!
+        let second = store.library.byName["b.mov"]!
+        store.catalog.replace([CatalogEntry(video: Video(name: first.name, size: first.size,
+            contentType: "video/mp4", downloadUrl: "/api/download/a.mp4"), filename: first.name, supported: true)],
+            local: store.library.byName)
+        store.toggleMark(first)
+        store.toggleMark(second)
+        await store.delete(first)
+        try expect(!fm.fileExists(atPath: firstURL.path) && fm.fileExists(atPath: secondURL.path), "single deletion removes only the selected file")
+        try expect(store.library.items == [second] && store.library.bytes == 22, "single deletion refreshes local list and storage total")
+        try expect(store.marks.names == [second.name] && store.marks.bytes == 22, "single deletion reconciles deletion marks")
+        try expect(store.catalog.downloadedCount == 0 && store.catalog.pendingCount == 1, "deleted download can be downloaded again")
+        try expect(!store.gate.busy, "single deletion releases operation gate")
+
+        // Simulate a Files app replacement while the confirmation is onscreen.
+        try Data(repeating: 0x82, count: 22).write(to: secondURL, options: .atomic)
+        await store.delete(second)
+        try expect(fm.fileExists(atPath: secondURL.path), "old confirmation cannot delete a same-sized replacement")
+        try expect(store.library.byName[second.name]?.identity != second.identity && store.library.bytes == 22,
+                   "rejected deletion refreshes the changed file")
+        let replacement = store.library.byName[second.name]!
+        await store.delete(replacement)
+        try expect(store.library.items.isEmpty && store.library.bytes == 0 && store.marks.names.isEmpty,
+                   "new confirmation deletes replacement and clears its mark")
+        for _ in 0..<200 {
+            if defaults.stringArray(forKey: "pendingDeletion") == [] { return }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        throw Failure(message: "deleted mark did not persist")
     }
 
     @MainActor

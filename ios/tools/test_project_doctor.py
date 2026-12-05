@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -93,6 +94,16 @@ class ProjectDoctorTests(unittest.TestCase):
         self.assertEqual(spec["targets"]["NiceVideos"]["settings"]["configs"]["Debug"]["PRODUCT_BUNDLE_IDENTIFIER"], "com.example.existing")
         self.assertEqual(len(list((self.root / ".project-backups").glob("*/NiceVideos.xcodeproj/project.pbxproj"))), 1)
         self.assertEqual((old / "project.pbxproj").read_text(), "original project")
+
+    def test_prepare_persists_explicit_signing_overrides(self):
+        (self.root / doctor.PROJECT).mkdir()
+        output = self.root / ".project-setup-test.json"
+        with patch.object(doctor, "read_project", return_value=self.project), \
+                patch.dict(os.environ, {"NICEVIDEOS_SIGNING_TEAM": "EXPLICITTEAM", "NICEVIDEOS_SIGNING_BUNDLE": "com.local.chosen"}):
+            doctor.prepare(self.root, output)
+        settings = json.loads(output.read_text())["targets"]["NiceVideos"]["settings"]
+        self.assertEqual(settings["configs"]["Debug"]["DEVELOPMENT_TEAM"], "EXPLICITTEAM")
+        self.assertEqual(settings["configs"]["Debug"]["PRODUCT_BUNDLE_IDENTIFIER"], "com.local.chosen")
 
     def test_prepare_unreadable_project_fails_without_replacing(self):
         (self.root / doctor.PROJECT).mkdir()

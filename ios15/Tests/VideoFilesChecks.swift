@@ -35,6 +35,8 @@ struct VideoFilesChecks {
         try expect(try Data(contentsOf: item.url) == binary, "download installation")
         try expect(try await files.existing(entry) == item, "installed size lookup")
         try expect(try await files.verified(entry), "complete binary file")
+        try expect(item.displayName == clip.name, "local display name hides server hash")
+        try expect(try await files.playbackURL(item) == item.url, "open complete local file without network")
         let scanned = try await files.scan()
         try expect(scanned == [item], "scan discovers installed file: expected \(item), found \(scanned)")
 
@@ -56,7 +58,11 @@ struct VideoFilesChecks {
         let replacement = Data(repeating: 0x01, count: 24)
         try replacement.write(to: temporary)
         let changed = try await files.install(temporary, response: ok, entry: entry)
-        try expect(changed == item && (try? Data(contentsOf: item.url)) == replacement, "valid replacement installed")
+        try expect(changed.url == item.url && changed.size == item.size && changed.identity != item.identity
+                   && (try? Data(contentsOf: item.url)) == replacement, "valid replacement gets a fresh identity")
+        try expect(await files.remove([item]).isEmpty, "stale confirmation cannot delete same-sized replacement")
+        let stalePlayback = try? await files.playbackURL(item)
+        try expect(stalePlayback == nil, "playback rejects a stale local selection")
 
         // A directory substituted at a known file URL must never be recursively removed.
         try fm.removeItem(at: item.url)
@@ -72,9 +78,55 @@ struct VideoFilesChecks {
         try expect(await files.remove([item]).isEmpty && fm.fileExists(atPath: external.path), "symbolic link replacement protected")
         try fm.removeItem(at: item.url)
         try binary.write(to: item.url)
-        try expect(await files.remove([item]) == [item] && !fm.fileExists(atPath: item.url.path), "local removal")
-        try expect(await files.remove([item]) == [item], "local removal idempotent")
+        let current = try await files.scan().first!
+        try expect(await files.remove([current]) == [current] && !fm.fileExists(atPath: item.url.path), "local removal")
+        try expect(await files.remove([current]) == [current], "local removal idempotent")
+
+        try await checkLocalImports(files: files, folder: downloads, scratch: scratch)
 
         print("VideoFilesChecks passed")
+    }
+
+    private static func checkLocalImports(files: VideoFiles, folder: URL, scratch: URL) async throws {
+        let fm = FileManager.default
+        let source = scratch.appendingPathComponent("本地 #视频.MOV")
+        let contents = Data(repeating: 0x81, count: 33)
+        try contents.write(to: source)
+        let first = try await files.importVideo(source)
+        let second = try await files.importVideo(source)
+        try expect(first.name == source.lastPathComponent && first.url != source, "import preserves original name inside Downloads")
+        try expect(second.name == "本地 #视频 (2).MOV" && second.url != first.url, "same-name import never overwrites an existing video")
+        try expect(try Data(contentsOf: source) == contents && (try? Data(contentsOf: first.url)) == contents,
+                   "import copies the complete video and preserves its source")
+        try expect(try await files.playbackURL(first) == first.url, "imported copy is available for offline playback")
+        let restarted = VideoFiles(folder: folder)
+        try expect(try await restarted.scan() == [second, first].sorted { $0.name < $1.name }, "imports survive storage restart")
+        let nonVideo = folder.appendingPathComponent("notes.txt")
+        let hidden = folder.appendingPathComponent(".unfinished.mp4")
+        let link = folder.appendingPathComponent("linked.mp4")
+        try contents.write(to: nonVideo)
+        try contents.write(to: hidden)
+        try fm.createSymbolicLink(at: link, withDestinationURL: source)
+        try expect(try await files.scan().count == 2, "local video list excludes non-videos, hidden copies and symlinks")
+        let outside = LocalVideo(url: source, size: first.size, identity: first.identity)
+        try expect(await files.remove([outside]).isEmpty && fm.fileExists(atPath: source.path), "local deletion cannot escape Downloads")
+        try expect(await files.remove([first]) == [first], "single imported video deletion")
+        try expect(fm.fileExists(atPath: second.url.path) && fm.fileExists(atPath: source.path)
+                   && fm.fileExists(atPath: nonVideo.path), "single deletion keeps other files and imported source")
+
+        let empty = scratch.appendingPathComponent("empty.mp4")
+        try Data().write(to: empty)
+        let emptyImport = try? await files.importVideo(empty)
+        let textImport = try? await files.importVideo(nonVideo)
+        try expect(emptyImport == nil && textImport == nil, "reject empty and non-video imports")
+        let leftovers = try fm.contentsOfDirectory(atPath: folder.path).filter { $0.hasPrefix(".nicevideos-import-") }
+        try expect(leftovers.isEmpty, "failed/successful imports leave no partial copies")
+        let interrupted = folder.appendingPathComponent(".nicevideos-import-" + UUID().uuidString + ".tmp")
+        let unrelatedHidden = folder.appendingPathComponent(".nicevideos-import-user-notes.tmp")
+        try contents.write(to: interrupted)
+        try contents.write(to: unrelatedHidden)
+        _ = try await VideoFiles(folder: folder).scan()
+        try expect(!fm.fileExists(atPath: interrupted.path) && fm.fileExists(atPath: unrelatedHidden.path),
+                   "restart removes only known interrupted import copies")
     }
 }

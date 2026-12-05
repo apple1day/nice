@@ -1,6 +1,7 @@
 import SwiftUI
 import Combine
 import AVKit
+import UniformTypeIdentifiers
 
 private func byteLabel(_ bytes: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
@@ -21,10 +22,10 @@ private func byteLabel(_ bytes: Int64) -> String {
                 .tabItem { Label("下载", systemImage: "arrow.down.circle") }
 
                 NavigationView {
-                    LocalPage(store: store, library: store.library)
+                    LocalPage(store: store, library: store.library, gate: store.gate)
                 }
                 .navigationViewStyle(.stack)
-                .tabItem { Label("已下载", systemImage: "folder") }
+                .tabItem { Label("本地视频", systemImage: "play.rectangle") }
 
                 NavigationView {
                     FilesPage(server: store.server)
@@ -142,7 +143,9 @@ private func byteLabel(_ bytes: Int64) -> String {
             ProgressView("正在刷新")
         }
         if activity.busy {
-            if activity.deletingLocal {
+            if activity.importingLocal {
+                ProgressView("正在导入：\(activity.current)")
+            } else if activity.deletingLocal {
                 ProgressView("正在清理本地视频")
             } else if activity.deletingRemote {
                 ProgressView(activity.current.isEmpty ? "正在确认本地副本" : "正在删除远程：\(activity.current)")
@@ -202,7 +205,7 @@ private func byteLabel(_ bytes: Int64) -> String {
     @ObservedObject var library: LibraryState
 
     var body: some View {
-        Text("本地已下载：\(library.items.count) 个 · 占用 \(byteLabel(library.bytes))").font(.headline)
+        Text("本地视频：\(library.items.count) 个 · 占用 \(byteLabel(library.bytes))").font(.headline)
     }
 }
 
@@ -211,8 +214,9 @@ private func byteLabel(_ bytes: Int64) -> String {
     var showLocalProgress = false
 
     var body: some View {
-        if showLocalProgress && activity.deletingLocal {
-            ProgressView("正在清理本地视频")
+        if showLocalProgress {
+            if activity.deletingLocal { ProgressView("正在清理本地视频") }
+            if activity.importingLocal { ProgressView("正在导入：\(activity.current)") }
         }
         if !activity.message.isEmpty { Text(activity.message).font(.footnote) }
     }
@@ -243,29 +247,80 @@ private func byteLabel(_ bytes: Int64) -> String {
 @MainActor private struct LocalPage: View {
     let store: Store
     @ObservedObject var library: LibraryState
+    @ObservedObject var gate: GateState
     @State private var selected: LocalVideo?
+    @State private var deletion: LocalVideo?
+    @State private var importing = false
+
+    // Include the existing server-video extensions when a provider gives them
+    // a more specific type than public.movie (for example MKV or WebM).
+    private var videoTypes: [UTType] {
+        [.movie, .video] + Video.extensions.sorted().compactMap { UTType(filenameExtension: $0) }
+    }
 
     var body: some View {
         List {
             Section {
                 LocalUsage(library: library)
+                Button { importing = true } label: {
+                    Label("从文件导入视频", systemImage: "square.and.arrow.down")
+                }
+                .disabled(gate.busy)
+                Text("点击视频即可播放，向左滑动可删除单个视频。支持查看下载内容和导入的视频。")
+                    .font(.footnote).foregroundColor(.secondary)
                 MarkSummary(marks: store.marks)
                 ClearDownloads(store: store, gate: store.gate, isEmpty: library.items.isEmpty)
                 OperationMessage(activity: store.activity, showLocalProgress: true)
             }
-            ForEach(library.items) { item in
-                Button { selected = item } label: {
-                    LocalRow(item: item, marks: store.marks)
+            Section(header: Text("视频（\(library.items.count)）")) {
+                if library.items.isEmpty {
+                    Text("还没有本地视频。下载或导入视频后，即可离线观看。")
+                        .foregroundColor(.secondary)
+                }
+                ForEach(library.items) { item in
+                    Button { selected = item } label: {
+                        HStack {
+                            LocalRow(item: item, marks: store.marks)
+                            Spacer(minLength: 12)
+                            Image(systemName: "play.circle").font(.title2).foregroundColor(.accentColor)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .disabled(gate.mode == .deleteLocal)
+                    .accessibilityLabel("播放 \(item.displayName)")
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        // The destructive operation starts only after confirmation;
+                        // avoid List's optimistic removal for a destructive swipe button.
+                        Button { deletion = item } label: { Label("删除", systemImage: "trash") }
+                            .tint(.red)
+                            .disabled(gate.busy)
+                            .accessibilityLabel("删除本地视频 \(item.displayName)")
+                    }
                 }
             }
         }
         .safeAreaInset(edge: .bottom) {
             MarkedDeletionButton(store: store, marks: store.marks, gate: store.gate)
         }
-        .navigationTitle("已下载")
+        .navigationTitle("本地视频")
+        .task { await store.scan() }
         .refreshable { await store.scan() }
         .sheet(item: $selected) { item in
             LocalPlayer(store: store, item: item).id(item.id)
+        }
+        .fileImporter(isPresented: $importing, allowedContentTypes: videoTypes) { result in
+            switch result {
+            case .success(let url): Task { await store.importVideo(url) }
+            case .failure(let error): store.show(error)
+            }
+        }
+        .alert("删除本地视频？", isPresented: Binding(
+            get: { deletion != nil }, set: { if !$0 { deletion = nil } }
+        ), presenting: deletion) { item in
+            Button("删除", role: .destructive) { Task { await store.delete(item) } }
+            Button("取消", role: .cancel) {}
+        } message: { item in
+            Text("删除本机的“\(item.displayName)”（\(byteLabel(item.size))），服务器和导入来源文件保留。")
         }
     }
 }
@@ -285,13 +340,13 @@ private func byteLabel(_ bytes: Int64) -> String {
     @State private var confirm = false
 
     var body: some View {
-        Button("一键删除已下载视频", role: .destructive) { confirm = true }
+        Button("一键删除全部本地视频", role: .destructive) { confirm = true }
             .disabled(gate.busy || isEmpty)
-            .alert("删除全部本地下载？", isPresented: $confirm) {
+            .alert("删除全部本地视频？", isPresented: $confirm) {
                 Button("删除", role: .destructive) { Task { await store.deleteAll() } }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("仅删除本 App 的本地文件，不会删除服务器视频。")
+                Text("删除本 App 的下载和导入视频，服务器和导入来源文件保留。")
             }
     }
 }
@@ -300,16 +355,10 @@ private func byteLabel(_ bytes: Int64) -> String {
     let item: LocalVideo
     @ObservedObject var marks: MarkState
 
-    private var title: String {
-        let name = item.name
-        let prefix = name.prefix(16)
-        guard prefix.count == 16, prefix.allSatisfy(\.isHexDigit), name.dropFirst(16).first == "_" else { return name }
-        return String(name.dropFirst(17))
-    }
 
     var body: some View {
         VStack(alignment: .leading) {
-            Text(title).foregroundColor(.primary)
+            Text(item.displayName).foregroundColor(.primary)
             if marks.names.contains(item.name) {
                 Label("待删除", systemImage: "trash").foregroundColor(.orange).font(.caption)
             }
@@ -350,26 +399,77 @@ private func byteLabel(_ bytes: Int64) -> String {
     let store: Store
     let item: LocalVideo
     @State private var player: AVPlayer?
+    @State private var observation: NSKeyValueObservation?
+    @State private var loading = true
+    @State private var error = ""
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
+                Text(item.displayName).font(.headline).lineLimit(2)
                 Spacer()
-                Button("关闭") { dismiss() }.padding()
+                Button("关闭") { dismiss() }
             }
-            VideoPlayer(player: player)
+            .padding()
+            ZStack {
+                VideoPlayer(player: player)
+                if loading { ProgressView("正在读取本地视频").tint(.white) }
+                if !error.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle").font(.largeTitle)
+                        Text("无法播放此视频").font(.headline)
+                        Text(error).font(.footnote).multilineTextAlignment(.center)
+                        Text("文件仍保留，可关闭后左滑删除。此版本使用系统播放器，格式和编码需受系统支持。")
+                            .font(.footnote).multilineTextAlignment(.center)
+                    }
+                    .padding().frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.black)
+                }
+            }
             HStack {
                 Spacer()
                 PlayerMarkButton(store: store, item: item, marks: store.marks).padding()
             }
         }
         .background(Color.black).foregroundColor(.white)
-        .onAppear {
-            if player == nil { player = AVPlayer(url: item.url) }
-            player?.play()
+        .task {
+            do {
+                let url = try await store.playbackURL(item)
+                guard !Task.isCancelled else { return }
+                let movie = AVPlayerItem(url: url)
+                let activePlayer = AVPlayer(playerItem: movie)
+                player = activePlayer
+                observation = movie.observe(\.status, options: [.initial, .new]) { movie, _ in
+                    Task { @MainActor in
+                        guard player?.currentItem === movie else { return }
+                        if movie.status == .readyToPlay { loading = false }
+                        if movie.status == .failed {
+                            loading = false
+                            error = movie.error?.localizedDescription ?? "系统无法解码这个视频文件"
+                        }
+                    }
+                }
+                activePlayer.play()
+            } catch {
+                guard !Task.isCancelled else { return }
+                loading = false
+                self.error = error.localizedDescription
+            }
         }
-        .onDisappear { player?.pause() }
+        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime).receive(on: RunLoop.main)) { note in
+            guard let movie = note.object as? AVPlayerItem, player?.currentItem === movie else { return }
+            loading = false
+            error = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
+                ?? "播放失败，请关闭后重试"
+        }
+        .onDisappear {
+            observation?.invalidate()
+            observation = nil
+            player?.pause()
+            player?.replaceCurrentItem(with: nil)
+            player = nil
+        }
     }
 }
 
