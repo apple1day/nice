@@ -1,9 +1,37 @@
 import Combine
 import Foundation
 
+protocol FileLibraryStoring: Sendable {
+    func scan() async throws -> [StoredFile]
+    func localURL(_ record: StoredFile) async throws -> URL
+    func install(_ temporary: URL, response: HTTPURLResponse, file: LibraryFile,
+                 server base: URL, installationID: UUID) async throws -> StoredFile
+    func remove(_ record: StoredFile) async throws
+    func verifyRemoteCopy(_ record: StoredFile) async throws
+}
+
+extension FileStorage: FileLibraryStoring {}
+
+protocol FileTransferControlling: AnyObject {
+    func start(_ request: URLRequest)
+    func cancel()
+}
+
+protocol FileTransferMaking {
+    func make(expectedSize: Int64, progress: @escaping (Double) -> Void,
+              completion: @escaping (Result<(URL, HTTPURLResponse), Error>) -> Void) -> FileTransferControlling
+}
+
+struct DefaultFileTransferFactory: FileTransferMaking {
+    func make(expectedSize: Int64, progress: @escaping (Double) -> Void,
+              completion: @escaping (Result<(URL, HTTPURLResponse), Error>) -> Void) -> FileTransferControlling {
+        FileTransfer(expectedSize: expectedSize, progress: progress, completion: completion)
+    }
+}
+
 /// Owns one foreground transfer. URLSession's temporary file must be moved before
 /// its delegate callback returns; the storage actor then validates and installs it.
-private final class FileTransfer: NSObject, URLSessionDownloadDelegate {
+private final class FileTransfer: NSObject, URLSessionDownloadDelegate, FileTransferControlling {
     private var session: URLSession?
     private var task: URLSessionDownloadTask?
     private var finished = false
@@ -113,11 +141,14 @@ private final class FileRequestDelegate: NSObject, URLSessionTaskDelegate {
     @Published private(set) var deletingRemote = false
     @Published private(set) var remoteNotice = ""
 
-    private let storage: FileStorage
+    private let storage: FileLibraryStoring
+    private let transferFactory: FileTransferMaking
+    private let loadCatalog: (URLRequest) async throws -> (Data, URLResponse)
     private var connectedBase: URL?
     private var catalogToken = UUID()
     private var downloadToken: UUID?
-    private var transfer: FileTransfer?
+    @Published private var installingToken: UUID?
+    private var transfer: FileTransferControlling?
     private var scanRevision = 0
     private var catalogByName: [String: LibraryFile] = [:]
     private var localByID: [String: StoredFile] = [:]
@@ -128,19 +159,30 @@ private final class FileRequestDelegate: NSObject, URLSessionTaskDelegate {
     private var batchToken: UUID?
     private var pendingRefreshBase: URL?
 
-    var busy: Bool { activeID != nil || downloadingImages || deletingRemote || !deletingIDs.isEmpty }
+    var busy: Bool {
+        activeID != nil || installingToken != nil || downloadingImages || deletingRemote || !deletingIDs.isEmpty
+    }
 
-    init(storage: FileStorage = FileStorage()) { self.storage = storage }
+    init(storage: FileLibraryStoring = FileStorage(),
+         transferFactory: FileTransferMaking = DefaultFileTransferFactory(),
+         loadCatalog: @escaping (URLRequest) async throws -> (Data, URLResponse) = {
+             try await URLSession.shared.data(for: $0)
+         }) {
+        self.storage = storage
+        self.transferFactory = transferFactory
+        self.loadCatalog = loadCatalog
+    }
 
     deinit { transfer?.cancel() }
 
     func serverChanged() {
-        cancel()
+        // Invalidate deferred work before cancellation can release the busy gate.
         connection = UUID()
+        pendingRefreshBase = nil
+        cancel()
         catalogToken = UUID()
         connectedBase = nil
         catalog = []
-        pendingRefreshBase = nil
         loading = false
         failures = [:]
         message = "服务器地址已修改，连接后查看文件"
@@ -165,7 +207,7 @@ private final class FileRequestDelegate: NSObject, URLSessionTaskDelegate {
             var request = URLRequest(url: url)
             request.cachePolicy = .reloadIgnoringLocalCacheData
             request.timeoutInterval = 20
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await loadCatalog(request)
             guard catalogToken == token else { return }
             guard let response = response as? HTTPURLResponse else {
                 throw FileFailure(message: "服务器未返回有效文件列表")
@@ -283,7 +325,7 @@ private final class FileRequestDelegate: NSObject, URLSessionTaskDelegate {
         progress = 0
         failures.removeValue(forKey: file.name)
         message = "正在下载：\(file.name)"
-        let transfer = FileTransfer(expectedSize: file.size, progress: { [weak self] value in
+        let transfer = transferFactory.make(expectedSize: file.size, progress: { [weak self] value in
             Task { @MainActor [weak self] in
                 guard self?.downloadToken == token else { return }
                 self?.progress = value
@@ -302,6 +344,7 @@ private final class FileRequestDelegate: NSObject, URLSessionTaskDelegate {
     }
 
     func cancel() {
+        defer { resumeRefreshIfNeeded() }
         stopQueuedImages()
         guard downloadToken != nil else { return }
         let name = catalog.first(where: { isDownloading($0) })?.name
@@ -395,6 +438,10 @@ private final class FileRequestDelegate: NSObject, URLSessionTaskDelegate {
 
     private func completed(_ result: Result<(URL, HTTPURLResponse), Error>, file: LibraryFile,
                            base: URL, token: UUID) async {
+        defer {
+            if installingToken == token { installingToken = nil }
+            resumeRefreshIfNeeded()
+        }
         guard downloadToken == token else {
             if case .success(let staged) = result { try? FileManager.default.removeItem(at: staged.0) }
             return
@@ -402,6 +449,9 @@ private final class FileRequestDelegate: NSObject, URLSessionTaskDelegate {
         let completedBatch = batchToken
         do {
             let (temporary, response) = try result.get()
+            // Cancellation must wait for an in-flight install and its rollback
+            // before refreshing the catalog or allowing another local mutation.
+            installingToken = token
             let record = try await storage.install(temporary, response: response, file: file,
                                                    server: base, installationID: token)
             guard downloadToken == token else {
@@ -423,9 +473,11 @@ private final class FileRequestDelegate: NSObject, URLSessionTaskDelegate {
                 batchProcessed += 1
                 startNextImage()
             }
-            resumeRefreshIfNeeded()
         } catch {
-            guard downloadToken == token else { return }
+            guard downloadToken == token else {
+                if installingToken == token { await scan() }
+                return
+            }
             downloadToken = nil
             activeID = nil
             transfer = nil
@@ -437,7 +489,6 @@ private final class FileRequestDelegate: NSObject, URLSessionTaskDelegate {
                 batchFailed += 1
                 startNextImage()
             }
-            resumeRefreshIfNeeded()
         }
     }
 }

@@ -25,7 +25,9 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
     private var recordsByID: [String: LibraryFileRecord] = [:]
     private let defaults: UserDefaults
     private let configuration: URLSessionConfiguration?
+    private let validateStaged: @Sendable (URL, URLResponse?, LibraryFileRecord) throws -> ValidatedLibraryDownload
     private var active: [String: URLSessionDownloadTask] = [:]
+    private var validations: [String: Task<ValidatedLibraryDownload, Error>] = [:]
     private var refreshTask: Task<Void, Never>?
     private var refreshID = UUID()
     private var serverGeneration = UUID()
@@ -49,13 +51,19 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
     }()
 
     init(storage: FileLibraryStorage? = nil, defaults: UserDefaults = .standard,
-         configuration: URLSessionConfiguration? = nil) {
+         configuration: URLSessionConfiguration? = nil,
+         validateStaged: @escaping @Sendable (URL, URLResponse?, LibraryFileRecord) throws -> ValidatedLibraryDownload = {
+             try FileLibraryStorage.validateDownload(temp: $0, response: $1, record: $2)
+         }) {
         self.defaults = defaults
         self.configuration = configuration
+        self.validateStaged = validateStaged
         super.init()
         do {
             let storage = try storage ?? FileLibraryStorage()
             let loaded = try storage.loadRecords()
+            do { try storage.clearAbandonedDownloadStaging() }
+            catch { notice = "未完成下载的暂存文件尚未清理：\(error.localizedDescription)" }
             disk = storage
             records = loaded
             recordsByID = Dictionary(uniqueKeysWithValues: loaded.map { ($0.id, $0) })
@@ -73,6 +81,8 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
         imageBatchIDs.removeAll()
         imageBatchRunning = false
         active.removeAll()
+        validations.values.forEach { $0.cancel() }
+        validations.removeAll()
         session.invalidateAndCancel()
     }
 
@@ -306,6 +316,7 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
         guard let index = records.firstIndex(where: { $0.taskToken == record.taskToken && $0.state == .downloading }) else { return }
         // Revoke ownership before cancellation; queued completion callbacks cannot install bytes.
         let task = active.removeValue(forKey: record.id)
+        validations.removeValue(forKey: record.taskToken)?.cancel()
         var next = records
         next[index].attempt = UUID().uuidString
         next[index].state = .failed
@@ -384,6 +395,7 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
     }
 
     private func fail(_ record: LibraryFileRecord, message: String) {
+        validations.removeValue(forKey: record.taskToken)?.cancel()
         active.removeValue(forKey: record.id)
         progress.removeValue(forKey: record.id)
         lastProgress.removeValue(forKey: record.id)
@@ -413,28 +425,51 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        guard let record = matchingRecord(downloadTask), let disk = disk else { return }
+        guard let record = matchingRecord(downloadTask), let disk = disk, validations[record.taskToken] == nil else { return }
         do {
-            try disk.install(temp: location, response: downloadTask.response, record: record)
-            guard let index = records.firstIndex(where: { $0.taskToken == record.taskToken }) else { return }
-            var next = records
-            next[index].state = .complete
-            next[index].message = nil
-            next[index].downloadedAt = Date()
-            // If persistence fails, retain the validated payload. Recovery detects it
-            // after relaunch; the user can delete it or open it in the current session.
-            records = next
-            active.removeValue(forKey: record.id)
-            progress.removeValue(forKey: record.id)
-            lastProgress.removeValue(forKey: record.id)
-            do { try disk.saveRecords(next) }
-            catch { errorMessage = "文件已下载，但索引更新失败：\(error.localizedDescription)" }
-            finishQueuedImage(record)
+            let staged = try disk.stageDownload(temp: location, record: record)
+            let response = downloadTask.response
+            let validator = validateStaged
+            let worker = Task.detached(priority: .utility) {
+                try Task.checkCancellation()
+                return try validator(staged, response, record)
+            }
+            validations[record.taskToken] = worker
+            progress[record.id] = 1
+            Task { @MainActor [weak self] in
+                let result = await worker.result
+                // The path is unique to this attempt, never a user's final file.
+                defer { try? FileManager.default.removeItem(at: staged) }
+                guard let self = self, self.validations[record.taskToken] != nil,
+                      self.matchingRecord(downloadTask)?.taskToken == record.taskToken else { return }
+                self.validations.removeValue(forKey: record.taskToken)
+                do {
+                    let validated = try result.get()
+                    try disk.installValidated(validated, record: record)
+                    guard let index = self.records.firstIndex(where: { $0.taskToken == record.taskToken }) else { return }
+                    var next = self.records
+                    next[index].state = .complete
+                    next[index].message = nil
+                    next[index].downloadedAt = Date()
+                    // Preserve validated bytes even if the index commit fails;
+                    // the existing startup recovery will reconcile them.
+                    self.records = next
+                    self.active.removeValue(forKey: record.id)
+                    self.progress.removeValue(forKey: record.id)
+                    self.lastProgress.removeValue(forKey: record.id)
+                    do { try disk.saveRecords(next) }
+                    catch { self.errorMessage = "文件已下载，但索引更新失败：\(error.localizedDescription)" }
+                    self.finishQueuedImage(record)
+                } catch { self.fail(record, message: error.localizedDescription) }
+            }
         } catch { fail(record, message: error.localizedDescription) }
     }
 
+    func isVerifying(_ record: LibraryFileRecord) -> Bool { validations[record.taskToken] != nil }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let record = matchingRecord(task) else { return }
+        if error == nil, validations[record.taskToken] != nil { return }
         fail(record, message: error?.localizedDescription ?? "下载未保存完成，请重试。")
     }
 
