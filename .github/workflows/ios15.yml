@@ -3,8 +3,7 @@ on:
   pull_request:
     paths:
       - 'ios15/**'
-      - 'videos/image_deletion*'
-      - 'videos/file_downloads.go'
+      - 'videos/file_downloads*.go'
       - 'ios/Branding/nice-logo.webp'
       - 'ios/tools/render_app_icon.swift'
       - 'refresh.sh'
@@ -16,8 +15,7 @@ on:
     branches: [main]
     paths:
       - 'ios15/**'
-      - 'videos/image_deletion*'
-      - 'videos/file_downloads.go'
+      - 'videos/file_downloads*.go'
       - 'ios/Branding/nice-logo.webp'
       - 'ios/tools/render_app_icon.swift'
       - 'refresh.sh'

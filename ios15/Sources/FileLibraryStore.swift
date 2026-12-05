@@ -177,8 +177,12 @@ final class URLSessionMediaTransport: MediaTransport {
 }
 
 @MainActor final class FileLibraryStore: ObservableObject {
-    @Published private(set) var catalog: [LibraryFile] = []
-    @Published private(set) var local: [StoredFile] = []
+    @Published private(set) var catalog: [LibraryFile] = [] {
+        didSet { catalogByName = Dictionary(uniqueKeysWithValues: catalog.map { ($0.name, $0) }) }
+    }
+    @Published private(set) var local: [StoredFile] = [] {
+        didSet { localByID = Dictionary(uniqueKeysWithValues: local.map { ($0.id, $0) }) }
+    }
     @Published private(set) var loading = false
     @Published private(set) var catalogReady = false
     @Published private(set) var batchLocked = false
@@ -187,6 +191,13 @@ final class URLSessionMediaTransport: MediaTransport {
     @Published private(set) var message = ""
     @Published private(set) var failures: [String: String] = [:]
     @Published private(set) var deletingIDs = Set<String>()
+    @Published private(set) var downloadingImages = false
+    @Published private(set) var batchTotal = 0
+    @Published private(set) var batchProcessed = 0
+    @Published private(set) var batchFailed = 0
+    @Published private(set) var deletingRemote = false
+    @Published private(set) var remoteNotice = ""
+    @Published private(set) var connectionID = UUID()
 
     private let storage: FileStorage
     private let transport: MediaTransport
@@ -197,20 +208,30 @@ final class URLSessionMediaTransport: MediaTransport {
     private var transferTask: Task<StoredFile, Error>?
     private var storageRevision = 0
     private var scanTask: Task<Bool, Never>?
+    private var catalogByName: [String: LibraryFile] = [:]
+    private var localByID: [String: StoredFile] = [:]
+    private var imageBatchTask: Task<Void, Never>?
+    private var imageBatchOwner: UUID?
+    private var stopImagesRequested = false
+    private var pendingRefreshBase: URL?
 
     init(storage: FileStorage = FileStorage(), transport: MediaTransport = URLSessionMediaTransport()) {
         self.storage = storage
         self.transport = transport
     }
 
-    deinit { transferTask?.cancel() }
+    deinit {
+        transferTask?.cancel()
+        imageBatchTask?.cancel()
+    }
 
     var pendingImages: [LibraryFile] { catalogReady ? catalog.filter { $0.isImage && localCopy(of: $0) == nil } : [] }
     var downloadedImages: [StoredFile] { catalogReady ? catalog.filter(\.isImage).compactMap { localCopy(of: $0) } : [] }
     var pendingImageCount: Int { pendingImages.count }
     var pendingImageBytes: Int64 { pendingImages.reduce(0) { $0 + $1.size } }
     var downloadedImageCount: Int { downloadedImages.count }
-    var canStartMediaBatch: Bool { !batchLocked && !loading && activeID == nil && deletingIDs.isEmpty }
+    var busy: Bool { batchLocked || activeID != nil || downloadingImages || deletingRemote || !deletingIDs.isEmpty }
+    var canStartMediaBatch: Bool { !busy && !loading }
 
     func hasCatalog(for base: URL) -> Bool { catalogReady && connectedBase == (try? FilePolicy.server(base)) }
 
@@ -226,10 +247,15 @@ final class URLSessionMediaTransport: MediaTransport {
         guard batchToken == token else { return }
         batchToken = nil
         batchLocked = false
+        resumeRefreshIfNeeded()
     }
 
     func serverChanged() {
+        stopImagesRequested = true
+        imageBatchTask?.cancel()
         cancelTransfer()
+        connectionID = UUID()
+        pendingRefreshBase = nil
         catalogToken = UUID()
         connectedBase = nil
         catalogReady = false
@@ -243,7 +269,7 @@ final class URLSessionMediaTransport: MediaTransport {
 
     @discardableResult
     func refresh(base originalBase: URL) async -> Bool {
-        guard !batchLocked, activeID == nil, deletingIDs.isEmpty else { return false }
+        guard !busy else { pendingRefreshBase = originalBase; return false }
         let base: URL
         do { base = try FilePolicy.server(originalBase) }
         catch { message = error.localizedDescription; return false }
@@ -306,7 +332,8 @@ final class URLSessionMediaTransport: MediaTransport {
 
     func localCopy(of file: LibraryFile) -> StoredFile? {
         guard let base = connectedBase, let id = try? FilePolicy.identity(file, server: base) else { return nil }
-        return local.first { $0.id == id && $0.file == file && $0.server == base.absoluteString }
+        guard let record = localByID[id], record.file == file, record.server == base.absoluteString else { return nil }
+        return record
     }
 
     func isDownloading(_ file: LibraryFile) -> Bool {
@@ -318,6 +345,63 @@ final class URLSessionMediaTransport: MediaTransport {
         guard !batchLocked else { message = "正在处理视频和图片批次，请等待完成"; return }
         do { _ = try startDownload(file, base: base, owner: nil) }
         catch { message = error.localizedDescription }
+    }
+
+    /// Files-page image batches and the combined media batch borrow the same lock.
+    /// Returning the task also lets callers await completion without polling UI state.
+    @discardableResult
+    func downloadImages(_ files: [LibraryFile], base originalBase: URL) -> Task<Void, Never>? {
+        guard canStartMediaBatch else { return nil }
+        do {
+            let base = try FilePolicy.server(originalBase)
+            guard hasCatalog(for: base) else { throw FileFailure(message: "服务器已变化，请刷新文件列表") }
+            var seen = Set<String>()
+            let queue = files.filter {
+                $0.isImage && catalogByName[$0.name] == $0 && localCopy(of: $0) == nil && seen.insert($0.name).inserted
+            }
+            guard !queue.isEmpty else { message = "当前筛选中没有待下载图片"; return nil }
+            guard let owner = beginMediaBatch() else { return nil }
+            imageBatchOwner = owner
+            stopImagesRequested = false
+            downloadingImages = true
+            batchTotal = queue.count
+            batchProcessed = 0
+            batchFailed = 0
+            let connection = connectionID
+            let task = Task { await self.performImageBatch(queue, base: base, owner: owner, connection: connection) }
+            imageBatchTask = task
+            return task
+        } catch { message = error.localizedDescription; return nil }
+    }
+
+    private func performImageBatch(_ queue: [LibraryFile], base: URL, owner: UUID, connection: UUID) async {
+        defer {
+            downloadingImages = false
+            imageBatchOwner = nil
+            imageBatchTask = nil
+            endMediaBatch(owner)
+        }
+        var problems: [String] = []
+        for file in queue {
+            if stopImagesRequested || Task.isCancelled || connectionID != connection { break }
+            do { try await downloadImage(file, base: base, batch: owner) }
+            catch {
+                if stopImagesRequested || Task.isCancelled || connectionID != connection { break }
+                batchFailed += 1
+                problems.append(file.name + "：" + error.localizedDescription)
+            }
+            batchProcessed += 1
+        }
+        if connectionID == connection {
+            let status = stopImagesRequested || Task.isCancelled ? "图片批量下载已停止" : "图片批量下载完成"
+            message = (["\(status)：成功 \(batchProcessed - batchFailed) 张，失败 \(batchFailed) 张，未处理 \(queue.count - batchProcessed) 张。"] + problems).joined(separator: "\n")
+        }
+    }
+
+    func stopQueuedImages() {
+        guard downloadingImages else { return }
+        stopImagesRequested = true
+        message = "已停止后续图片下载；等待当前图片完成。"
     }
 
     func downloadImage(_ file: LibraryFile, base: URL, batch owner: UUID) async throws {
@@ -338,27 +422,25 @@ final class URLSessionMediaTransport: MediaTransport {
               batchToken == owner, batchLocked == (owner != nil) else {
             throw FileFailure(message: "文件任务进行中，请稍后重试")
         }
-        guard hasCatalog(for: base), catalog.contains(file) else {
+        guard hasCatalog(for: base), catalogByName[file.name] == file else {
             throw FileFailure(message: "服务器已变化，请先刷新图片和文件列表")
         }
         guard localCopy(of: file) == nil else { throw FileFailure(message: "此文件已经下载") }
         let id = try FilePolicy.identity(file, server: base)
-        let url = try FilePolicy.downloadURL(file, server: base)
+        let request = try FilePolicy.downloadRequest(file, server: base)
         let token = UUID()
         downloadToken = token
         activeID = id
         progress = 0
         failures.removeValue(forKey: file.name)
         message = "正在下载：\(file.name)"
-        let task = Task { try await self.performDownload(file, base: base, url: url, token: token) }
+        let task = Task { try await self.performDownload(file, base: base, request: request, token: token) }
         transferTask = task
         return task
     }
 
-    private func performDownload(_ file: LibraryFile, base: URL, url: URL, token: UUID) async throws -> StoredFile {
+    private func performDownload(_ file: LibraryFile, base: URL, request: URLRequest, token: UUID) async throws -> StoredFile {
         do {
-            var request = URLRequest(url: url)
-            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
             let (temporary, response) = try await transport.download(for: request, expectedSize: file.size) { [weak self] value in
                 Task { @MainActor in
                     guard self?.downloadToken == token else { return }
@@ -380,12 +462,21 @@ final class URLSessionMediaTransport: MediaTransport {
                 throw CancellationError()
             }
             progress = 1
+            let catalogVersion = catalogToken
+            await scan()
+            // Cancellation/server changes can arrive while the post-install scan
+            // waits for storage. Roll back only this installation, never a retry.
+            guard downloadToken == token, !Task.isCancelled else {
+                try await storage.remove(record)
+                storageRevision += 1
+                await scan()
+                throw CancellationError()
+            }
             downloadToken = nil
             activeID = nil
             transferTask = nil
-            let catalogVersion = catalogToken
-            await scan()
             if catalogToken == catalogVersion { message = "下载完成：\(file.name)" }
+            resumeRefreshIfNeeded()
             return record
         } catch {
             if downloadToken == token {
@@ -395,12 +486,19 @@ final class URLSessionMediaTransport: MediaTransport {
                 progress = 0
                 failures[file.name] = error is CancellationError ? "已取消，可重新下载" : error.localizedDescription
                 message = failures[file.name]!
+                resumeRefreshIfNeeded()
             }
             throw error
         }
     }
 
     func cancel() {
+        if imageBatchOwner != nil {
+            stopImagesRequested = true
+            imageBatchTask?.cancel()
+            cancelTransfer()
+            return
+        }
         guard !batchLocked else { message = "请在下载页停止后续视频和图片"; return }
         cancelTransfer()
     }
@@ -415,6 +513,7 @@ final class URLSessionMediaTransport: MediaTransport {
         progress = 0
         if let name = name { failures[name] = "已取消，可重新下载" }
         message = "已取消下载"
+        resumeRefreshIfNeeded()
     }
 
     func remove(_ record: StoredFile) async -> Bool {
@@ -423,7 +522,7 @@ final class URLSessionMediaTransport: MediaTransport {
             return false
         }
         deletingIDs.insert(record.id)
-        defer { deletingIDs.remove(record.id) }
+        defer { deletingIDs.remove(record.id); resumeRefreshIfNeeded() }
         do {
             try await storage.remove(record)
             storageRevision += 1
@@ -438,27 +537,75 @@ final class URLSessionMediaTransport: MediaTransport {
         return try await storage.localURL(record)
     }
 
+    func remoteDeletionPlan(for files: [LibraryFile]) -> RemoteImageDeletionPlan? {
+        guard catalogReady, let base = connectedBase else { return nil }
+        var seen = Set<String>()
+        let records = files.compactMap { file -> StoredFile? in
+            guard file.isImage, file.size > 0, file.version != nil, catalogByName[file.name] == file,
+                  seen.insert(file.name).inserted, let saved = localCopy(of: file),
+                  (try? FilePolicy.remoteDeleteRequest(saved)) != nil else { return nil }
+            return saved
+        }
+        guard !records.isEmpty else { return nil }
+        return RemoteImageDeletionPlan(server: base.absoluteString, connection: connectionID, records: records)
+    }
+
+    func deleteRemote(_ plan: RemoteImageDeletionPlan) async {
+        guard canStartMediaBatch else { return }
+        guard plan.connection == connectionID, let base = connectedBase,
+              base.absoluteString == plan.server, hasCatalog(for: base) else {
+            remoteNotice = "服务器已切换，未删除任何远程图片。请重新确认。"
+            return
+        }
+        guard let owner = beginMediaBatch() else { return }
+        deletingRemote = true
+        remoteNotice = "正在核对本地副本并删除服务器图片…"
+        defer {
+            deletingRemote = false
+            endMediaBatch(owner)
+        }
+        var result = RemoteImageDeletionResult()
+        var seen = Set<String>()
+        for (offset, record) in plan.records.enumerated() {
+            guard !Task.isCancelled, connectionID == plan.connection else {
+                result.skipped += plan.records.count - offset
+                break
+            }
+            guard record.server == plan.server, record.file.isImage,
+                  seen.insert(record.id).inserted, catalogByName[record.file.name] == record.file,
+                  localByID[record.id] == record else { result.skipped += 1; continue }
+            do {
+                try await deleteRemoteImage(record, base: base, batch: owner)
+                result.deleted += 1
+            } catch { result.failures.append(record.file.name + "：" + error.localizedDescription) }
+        }
+        if !result.failures.isEmpty || result.skipped > 0 { await scan() }
+        remoteNotice = "服务器：\(plan.server)\n" + result.summary
+    }
+
+    private func resumeRefreshIfNeeded() {
+        guard canStartMediaBatch, let base = pendingRefreshBase else { return }
+        pendingRefreshBase = nil
+        let connection = connectionID
+        Task { [weak self] in
+            guard let self = self, self.connectionID == connection else { return }
+            await self.refresh(base: base)
+        }
+    }
+
     func deleteRemoteImage(_ record: StoredFile, base: URL, batch owner: UUID) async throws {
         guard batchToken == owner, batchLocked, hasCatalog(for: base), record.file.isImage,
               record.server == (try FilePolicy.server(base)).absoluteString,
-              catalog.contains(record.file), local.contains(record) else {
+              catalogByName[record.file.name] == record.file, localByID[record.id] == record else {
             throw FileFailure(message: "图片或服务器已变化，请刷新后重新确认")
         }
         let token = catalogToken
         let request = try await storage.remoteImageDeleteRequest(record, server: base)
-        guard catalogToken == token, batchToken == owner, hasCatalog(for: base), local.contains(record), !Task.isCancelled else {
+        guard catalogToken == token, batchToken == owner, hasCatalog(for: base), localByID[record.id] == record, !Task.isCancelled else {
             throw FileFailure(message: "图片或服务器已变化，已跳过远程删除")
         }
-        let (_, response) = try await transport.data(for: request)
-        guard response.url == request.url else { throw FileFailure(message: "删除响应地址无效") }
-        guard response.statusCode == 204 else {
-            switch response.statusCode {
-            case 404: throw FileFailure(message: "远程图片不存在，或服务器尚未支持安全图片删除，请更新并重启 videos 服务")
-            case 405, 501: throw FileFailure(message: "服务器尚未支持图片删除，请更新并重启 videos 服务")
-            case 409, 412: throw FileFailure(message: "远程图片已变化，与本地副本不一致，已保留")
-            default: throw FileFailure(message: "删除图片失败（HTTP \(response.statusCode)）")
-            }
-        }
+        let (data, response) = try await transport.data(for: request)
+        try FilePolicy.validateRemoteDeletion(data: data, response: response, request: request, name: record.file.name)
         // A server change while this request was in flight must not edit the new catalog.
         if catalogToken == token { catalog.removeAll { $0 == record.file } }
     }

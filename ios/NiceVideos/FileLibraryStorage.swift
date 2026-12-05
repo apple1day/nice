@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Darwin
 
 enum LibraryFileKind: String, Codable { case image, file }
 
@@ -9,12 +10,25 @@ struct LibraryFile: Codable, Identifiable, Hashable {
     let contentType: String
     let downloadUrl: String
     let kind: LibraryFileKind
+    let version: String?
     var id: String { name }
     var sizeLabel: String { ByteCountFormatter.string(fromByteCount: size, countStyle: .file) }
     var isImage: Bool { kind == .image && FileLibraryPolicy.imageExtensions.contains((name as NSString).pathExtension.lowercased()) }
 
+    init(name: String, size: Int64, contentType: String, downloadUrl: String,
+         kind: LibraryFileKind, version: String? = nil) {
+        self.name = name
+        self.size = size
+        self.contentType = contentType
+        self.downloadUrl = downloadUrl
+        self.kind = kind
+        self.version = version
+    }
+
     func storageID(server: URL) -> String {
-        FileLibraryPolicy.digest(server.absoluteString + "\n" + name + "\n" + String(size))
+        let legacy = server.absoluteString + "\n" + name + "\n" + String(size)
+        // Keep every pre-version manifest and payload at its original identity.
+        return FileLibraryPolicy.digest(legacy + (version.map { "\n" + $0 } ?? ""))
     }
 }
 
@@ -34,6 +48,11 @@ enum FileLibraryPolicy {
               file.size >= 0 else { throw ClientError("服务器返回了无效的文件名或大小。") }
         guard file.kind != .image || file.isImage else {
             throw ClientError("服务器返回了不受支持的图片类型。")
+        }
+        if let version = file.version {
+            guard version.count == 64, version.allSatisfy({ "0123456789abcdef".contains($0) }) else {
+                throw ClientError("服务器返回了无效的图片版本，请更新服务端后重试。")
+            }
         }
     }
 
@@ -60,6 +79,78 @@ enum FileLibraryPolicy {
         if http.expectedContentLength >= 0 && http.expectedContentLength != record.file.size {
             throw ClientError("文件大小已变化，请刷新服务器列表后重试。")
         }
+        if let version = record.file.version,
+           http.value(forHTTPHeaderField: "ETag") != "\"" + version + "\"" {
+            throw ClientError("图片版本已变化或服务器未返回版本，请刷新列表后重新下载。")
+        }
+    }
+
+    static func deleteRequest(for file: LibraryFile, server: URL) throws -> URLRequest {
+        _ = try downloadURL(for: file, server: server)
+        guard file.isImage, let version = file.version else {
+            throw ClientError("这张图片没有可核验的版本，请更新服务端、刷新列表并重新下载后再删除远程图片。")
+        }
+        var path = URLComponents()
+        path.path = "/api/files/" + file.name
+        var request = URLRequest(url: try ServerAddress.endpoint(path.percentEncodedPath, on: server))
+        request.httpMethod = "DELETE"
+        request.timeoutInterval = 30
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("\"" + version + "\"", forHTTPHeaderField: "If-Match")
+        return request
+    }
+
+    static func validateDeletionResponse(_ response: URLResponse?, data: Data,
+                                         for file: LibraryFile, server: URL) throws {
+        let expected = try deleteRequest(for: file, server: server).url!
+        guard let http = response as? HTTPURLResponse,
+              let received = http.url,
+              received.scheme == expected.scheme, received.host == expected.host, received.port == expected.port,
+              URLComponents(url: received, resolvingAgainstBaseURL: false)?.path == URLComponents(url: expected, resolvingAgainstBaseURL: false)?.path,
+              received.query == nil, received.fragment == nil else {
+            throw ClientError("服务器删除响应地址不匹配，未确认删除。")
+        }
+        switch http.statusCode {
+        case 200: break
+        case 412: throw ClientError("服务器上的图片已被替换，已保留新图片；请刷新列表。")
+        case 404: throw ClientError("服务器上已无此图片，或服务端尚未支持图片删除；请刷新列表并检查服务端版本。")
+        case 405, 428: throw ClientError("服务端尚未支持当前图片删除方式，请更新服务端。")
+        default: throw ClientError("远程图片删除失败（HTTP \(http.statusCode)）。")
+        }
+        struct DeletedFile: Decodable { let deleted: String }
+        guard let result = try? JSONDecoder().decode(DeletedFile.self, from: data), result.deleted == file.name else {
+            throw ClientError("服务器未确认删除指定图片，请更新服务端并刷新列表。")
+        }
+    }
+
+    static func digestFile(at url: URL) throws -> String {
+        let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var before = stat()
+        guard fstat(descriptor, &before) == 0, before.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
+            throw ClientError("图片已不再是普通文件，已停止操作。")
+        }
+        var hash = SHA256()
+        while let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty {
+            try Task.checkCancellation()
+            hash.update(data: data)
+        }
+        try Task.checkCancellation()
+        var after = stat()
+        var current = stat()
+        func matches(_ lhs: stat, _ rhs: stat) -> Bool {
+            lhs.st_dev == rhs.st_dev && lhs.st_ino == rhs.st_ino && lhs.st_size == rhs.st_size &&
+                lhs.st_mtimespec.tv_sec == rhs.st_mtimespec.tv_sec && lhs.st_mtimespec.tv_nsec == rhs.st_mtimespec.tv_nsec &&
+                lhs.st_ctimespec.tv_sec == rhs.st_ctimespec.tv_sec && lhs.st_ctimespec.tv_nsec == rhs.st_ctimespec.tv_nsec
+        }
+        guard fstat(descriptor, &after) == 0, lstat(url.path, &current) == 0,
+              current.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              matches(before, after), matches(after, current) else {
+            throw ClientError("核验期间图片已变化，已停止操作，请刷新后重试。")
+        }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }
 
@@ -151,6 +242,15 @@ final class FileLibraryStorage {
         return url
     }
 
+    func verifiedImageURL(for record: LibraryFileRecord) throws -> URL {
+        guard record.state == .complete, record.file.isImage, let version = record.file.version,
+              let url = try verifiedURL(for: record), try FileLibraryPolicy.digestFile(at: url) == version,
+              try verifiedURL(for: record) == url else {
+            throw ClientError("本地图片缺失、内容已变化或没有版本记录，已保留服务器图片。")
+        }
+        return url
+    }
+
     func loadRecords() throws -> [LibraryFileRecord] {
         guard let type = try itemType(manifest) else {
             // Without the commit-point index, a staged payload could be the only
@@ -195,6 +295,9 @@ final class FileLibraryStorage {
         guard try itemType(temp) == .typeRegular,
               (try fm.attributesOfItem(atPath: temp.path)[.size] as? NSNumber)?.int64Value == record.file.size else {
             throw ClientError("下载内容不完整或大小不匹配，请刷新列表后重试。")
+        }
+        if let version = record.file.version, try FileLibraryPolicy.digestFile(at: temp) != version {
+            throw ClientError("图片内容与服务器版本不一致，请刷新列表后重新下载。")
         }
         let destination = try payloadURL(for: record, createDirectories: true)
         guard try itemType(destination) == nil else { throw ClientError("本地已有该文件，请先删除后再下载。") }

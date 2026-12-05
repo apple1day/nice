@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 private struct BatchCheckFailure: LocalizedError {
     let message: String
@@ -12,6 +13,7 @@ private actor StubMediaTransport: MediaTransport {
     private(set) var dataRequests: [URLRequest] = []
     private(set) var downloadRequests: [URLRequest] = []
     private var nextDownload: ((URLRequest) async -> Void)?
+    private var omitImageETag = false
 
     func configure(base: URL, videos: [Video], files: [LibraryFile], videoStatus: Int = 200, fileStatus: Int = 200) throws {
         replies[base.appendingPathComponent("api/videos").absoluteString] = Reply(status: videoStatus,
@@ -37,6 +39,8 @@ private actor StubMediaTransport: MediaTransport {
         replies["DELETE " + url.absoluteString] = Reply(status: status, body: Data(), type: "application/json")
     }
 
+    func omitImageVersions(_ omit: Bool) { omitImageETag = omit }
+
     func observeNextDownload(_ observer: @escaping (URLRequest) async -> Void) { nextDownload = observer }
 
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
@@ -44,7 +48,10 @@ private actor StubMediaTransport: MediaTransport {
         let url = request.url!
         let reply: Reply
         if request.httpMethod == "DELETE" {
-            reply = replies["DELETE " + url.absoluteString] ?? Reply(status: 204, body: Data(), type: "application/json")
+            let success = url.path.hasPrefix("/api/files/")
+                ? Reply(status: 200, body: try JSONEncoder().encode(["deleted": url.lastPathComponent]), type: "application/json")
+                : Reply(status: 204, body: Data(), type: "application/json")
+            reply = replies["DELETE " + url.absoluteString] ?? success
         } else {
             reply = replies[url.absoluteString] ?? Reply(status: 404, body: Data(), type: "text/plain")
         }
@@ -68,8 +75,11 @@ private actor StubMediaTransport: MediaTransport {
     }
 
     private func response(_ url: URL, _ reply: Reply) -> HTTPURLResponse {
-        HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: nil,
-            headerFields: ["Content-Type": reply.type, "Content-Length": String(reply.body.count)])!
+        var headers = ["Content-Type": reply.type, "Content-Length": String(reply.body.count)]
+        if reply.type.hasPrefix("image/"), !omitImageETag {
+            headers["ETag"] = "\"" + SHA256.hash(data: reply.body).map { String(format: "%02x", $0) }.joined() + "\""
+        }
+        return HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: nil, headerFields: headers)!
     }
 
     func deletes() -> [URLRequest] { dataRequests.filter { $0.httpMethod == "DELETE" } }
@@ -110,8 +120,9 @@ private actor StubMediaTransport: MediaTransport {
         let temporary = root.appendingPathComponent(UUID().uuidString)
         try Data(repeating: 0x81, count: Int(file.size)).write(to: temporary)
         let url = try FilePolicy.downloadURL(file, server: base)
-        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
-            headerFields: ["Content-Type": file.contentType, "Content-Length": String(file.size)])!
+        var headers = ["Content-Type": file.contentType, "Content-Length": String(file.size)]
+        if let version = file.version { headers["ETag"] = "\"" + version + "\"" }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!
         let record = try await storage.install(temporary, response: response, file: file, server: base, installationID: UUID())
         await store.fileLibrary.scan()
         return record
@@ -135,11 +146,15 @@ struct MediaBatchChecks {
         return parts.string!
     }
 
+    private static func version(_ size: Int) -> String {
+        SHA256.hash(data: Data(repeating: 0x81, count: size)).map { String(format: "%02x", $0) }.joined()
+    }
+
     private static let video = Video(name: "clip.mp4", size: 24, contentType: "video/mp4", downloadUrl: "/api/download/clip.mp4")
     private static let image = LibraryFile(name: "猫 #?%图.png", size: 18, contentType: "image/png",
-        downloadUrl: route("/api/file-download/", "猫 #?%图.png"), kind: "image")
+        downloadUrl: route("/api/file-download/", "猫 #?%图.png"), kind: "image", version: version(18))
     private static let secondImage = LibraryFile(name: "second.jpg", size: 12, contentType: "image/jpeg",
-        downloadUrl: "/api/file-download/second.jpg", kind: "image")
+        downloadUrl: "/api/file-download/second.jpg", kind: "image", version: version(12))
     private static let document = LibraryFile(name: "keep.pdf", size: 9, contentType: "application/pdf",
         downloadUrl: "/api/file-download/keep.pdf", kind: "file")
 
@@ -154,6 +169,8 @@ struct MediaBatchChecks {
         try await checkStopAndSharedLock()
         try await checkConfirmationAndMissingCopy()
         try await checkOldServerAndAddressChange()
+        try await checkFilesPageInterfaces()
+        try await checkVersionedAndLegacyFiles()
         print("MediaBatchChecks passed")
     }
 
@@ -175,14 +192,15 @@ struct MediaBatchChecks {
         let snapshots = store.fileLibrary.downloadedImages
         let localVideo = store.library.items[0]
         await store.deleteDownloadedRemote(confirmedNames: store.catalog.downloadedNames,
-            confirmedImages: snapshots, confirmedBase: fixture.base)
+            confirmedImages: snapshots, confirmedBase: fixture.base, confirmedConnection: fixture.store.fileLibrary.connectionID)
         let deletes = await fixture.transport.deletes()
         try expect(deletes.count == 2 && deletes[0].url!.path == "/api/videos/clip.mp4"
-                   && deletes[1].url!.path == "/api/images/" + image.name,
+                   && deletes[1].url!.path == "/api/files/" + image.name,
                    "confirmed batch deletes remote video and downloaded image")
-        let proof = try JSONSerialization.jsonObject(with: deletes[1].httpBody!) as! [String: Any]
-        try expect((proof["size"] as? Int) == Int(image.size) && (proof["sha256"] as? String)?.count == 64,
-                   "image deletion carries the verified local size and SHA-256")
+        try expect(deletes[1].httpBody == nil && deletes[1].value(forHTTPHeaderField: "If-Match") == "\"" + image.version! + "\"",
+                   "image deletion uses the verified version as a strong If-Match condition")
+        try expect(requests[1].value(forHTTPHeaderField: "If-Match") == "\"" + image.version! + "\"",
+                   "image download is bound to the catalog version")
         try expect(FileManager.default.fileExists(atPath: localVideo.url.path), "remote deletion keeps local video")
         _ = try await fixture.storage.localURL(snapshots[0])
         try expect(store.fileLibrary.local.contains(snapshots[0]) && store.fileLibrary.catalog == [document],
@@ -240,12 +258,14 @@ struct MediaBatchChecks {
         try await fixture.load(videos: [], files: [image])
         await fixture.store.downloadAll()
         let record = fixture.store.fileLibrary.downloadedImages[0]
-        let deletionURL = URL(string: route("/api/images/", image.name), relativeTo: fixture.base)!.absoluteURL
+        let originalConnection = fixture.store.fileLibrary.connectionID
+        let originalPlan = fixture.store.fileLibrary.remoteDeletionPlan(for: [image])!
+        let deletionURL = URL(string: route("/api/files/", image.name), relativeTo: fixture.base)!.absoluteURL
         await fixture.transport.rejectDelete(deletionURL, status: 412)
-        await fixture.store.deleteDownloadedRemote(confirmedNames: [], confirmedImages: [record], confirmedBase: fixture.base)
+        await fixture.store.deleteDownloadedRemote(confirmedNames: [], confirmedImages: [record], confirmedBase: fixture.base, confirmedConnection: fixture.store.fileLibrary.connectionID)
         try expect(fixture.store.fileLibrary.catalog.contains(image) && fixture.store.fileLibrary.local.contains(record),
                    "server checksum rejection keeps both catalogs and local image")
-        try expect(fixture.store.activity.message.contains("远程图片已变化"), "checksum rejection is explained")
+        try expect(fixture.store.activity.message.contains("图片已变化"), "checksum rejection is explained")
         let previousDeletes = await fixture.transport.deletes().count
         let otherBase = URL(string: "http://media-b.test/")!
         fixture.store.server.address = otherBase.absoluteString
@@ -253,17 +273,23 @@ struct MediaBatchChecks {
                    "changing the shared server immediately invalidates image catalog")
         try await fixture.transport.configure(base: otherBase, videos: [], files: [image])
         await fixture.store.refresh()
-        await fixture.store.deleteDownloadedRemote(confirmedNames: [], confirmedImages: [record], confirmedBase: fixture.base)
-        await fixture.store.deleteDownloadedRemote(confirmedNames: [], confirmedImages: [record], confirmedBase: otherBase)
-        await fixture.store.deleteDownloadedRemote(confirmedNames: [], confirmedImages: [record], confirmedBase: nil)
+        await fixture.store.deleteDownloadedRemote(confirmedNames: [], confirmedImages: [record], confirmedBase: fixture.base, confirmedConnection: fixture.store.fileLibrary.connectionID)
+        await fixture.store.deleteDownloadedRemote(confirmedNames: [], confirmedImages: [record], confirmedBase: otherBase, confirmedConnection: fixture.store.fileLibrary.connectionID)
+        await fixture.store.deleteDownloadedRemote(confirmedNames: [], confirmedImages: [record], confirmedBase: nil, confirmedConnection: fixture.store.fileLibrary.connectionID)
         try expect(await fixture.transport.deletes().count == previousDeletes,
                    "old-server, undownloaded-current-server and missing confirmation snapshots never issue DELETE")
 
         fixture.store.server.address = fixture.base.absoluteString
         await fixture.store.refresh()
+        await fixture.store.deleteDownloadedRemote(confirmedNames: [], confirmedImages: [record], confirmedBase: fixture.base,
+            confirmedConnection: originalConnection)
+        await fixture.store.fileLibrary.deleteRemote(originalPlan)
+        await fixture.store.deleteDownloadedRemote(confirmedNames: [], confirmedImages: [record], confirmedBase: fixture.base)
+        try expect(await fixture.transport.deletes().count == previousDeletes,
+                   "A-to-B-to-A invalidates combined and files-page confirmations, and missing connection is rejected")
         let path = try await fixture.storage.localURL(record)
         try FileManager.default.removeItem(at: path)
-        await fixture.store.deleteDownloadedRemote(confirmedNames: [], confirmedImages: [record], confirmedBase: fixture.base)
+        await fixture.store.deleteDownloadedRemote(confirmedNames: [], confirmedImages: [record], confirmedBase: fixture.base, confirmedConnection: fixture.store.fileLibrary.connectionID)
         try expect(await fixture.transport.deletes().count == previousDeletes,
                    "a missing local image cannot authorize a remote deletion")
         try expect(fixture.store.fileLibrary.local.isEmpty, "failed local verification reconciles missing image records")
@@ -300,4 +326,81 @@ struct MediaBatchChecks {
         _ = await (refreshed, scanned)
         try expect(change.store.fileLibrary.catalogReady, "overlapping local scans do not invalidate a successful catalog refresh")
     }
+
+    private static func checkFilesPageInterfaces() async throws {
+        let fixture = try BatchFixture()
+        defer { fixture.cleanup() }
+        try await fixture.load(videos: [video], files: [image, secondImage, document])
+        let model = fixture.store.fileLibrary
+        await fixture.transport.observeNextDownload { _ in
+            // The files-page sub-batch must block the combined batch too.
+            await fixture.store.downloadAll()
+        }
+        let selected = model.downloadImages([secondImage, secondImage, document], base: fixture.base)
+        try expect(selected != nil && model.downloadingImages && model.busy && model.batchLocked,
+                   "files-page image sub-batch acquires the shared lock synchronously")
+        await selected?.value
+        let firstRequests = await fixture.transport.downloadRequests
+        try expect(firstRequests.count == 1 && firstRequests[0].url!.path == "/api/file-download/second.jpg",
+                   "files-page batch respects selected images, deduplicates and excludes documents and combined downloads")
+        try expect(model.batchTotal == 1 && model.batchProcessed == 1 && model.batchFailed == 0 && !model.busy,
+                   "files-page counters and lock release remain available")
+        await model.downloadImages([image], base: fixture.base)?.value
+        let both = model.remoteDeletionPlan(for: [image, secondImage, document])!
+        let single = model.remoteDeletionPlan(for: [secondImage])!
+        try expect(both.records.count == 2 && single.records.count == 1, "files-page single/batch remote plans match selected images")
+        await model.deleteRemote(single)
+        try expect(!model.catalog.contains(secondImage) && model.local.count == 2 && !model.deletingRemote,
+                   "single remote image deletion preserves local copies and releases the lock")
+        await model.deleteRemote(both)
+        try expect(model.catalog == [document] && model.local.count == 2,
+                   "files-page batch remote deletion skips a stale removed entry and keeps ordinary documents")
+        try expect(model.remoteNotice.contains("跳过 1") && !model.batchLocked,
+                   "files-page remote summary reports skipped snapshots")
+
+        let stopped = try BatchFixture()
+        defer { stopped.cleanup() }
+        try await stopped.load(videos: [], files: [image, secondImage])
+        let stopModel = stopped.store.fileLibrary
+        await stopped.transport.observeNextDownload { _ in await stopModel.stopQueuedImages() }
+        await stopModel.downloadImages([image, secondImage], base: stopped.base)?.value
+        try expect(stopModel.downloadedImageCount == 1 && stopModel.pendingImageCount == 1
+                   && stopModel.message.contains("已停止") && !stopModel.batchLocked,
+                   "files-page stop finishes current image and leaves the next image queued for later")
+        await stopped.transport.observeNextDownload { _ in await stopModel.cancel() }
+        await stopModel.downloadImages([secondImage], base: stopped.base)?.value
+        try expect(stopModel.downloadedImageCount == 1 && stopModel.activeID == nil && !stopModel.busy,
+                   "files-page cancel aborts current image without leaving a partial record or lock")
+        await stopModel.downloadImages([secondImage], base: stopped.base)?.value
+        try expect(stopModel.downloadedImageCount == 2, "cancelled files-page image can be retried")
+    }
+
+    private static func checkVersionedAndLegacyFiles() async throws {
+        let fixture = try BatchFixture()
+        defer { fixture.cleanup() }
+        try await fixture.load(videos: [], files: [image])
+        await fixture.transport.omitImageVersions(true)
+        await fixture.store.downloadAll()
+        try expect(fixture.store.fileLibrary.downloadedImages.isEmpty && fixture.store.activity.message.contains("失败 1"),
+                   "missing image ETag fails installation rather than marking the version downloaded")
+        await fixture.transport.omitImageVersions(false)
+        await fixture.store.downloadAll()
+        try expect(fixture.store.fileLibrary.downloadedImageCount == 1, "versioned image succeeds with matching ETag and bytes")
+
+        let legacy = try BatchFixture()
+        defer { legacy.cleanup() }
+        let old = LibraryFile(name: "legacy.png", size: 6, contentType: "image/png",
+                              downloadUrl: "/api/file-download/legacy.png", kind: "image")
+        try await legacy.load(videos: [], files: [old])
+        await legacy.store.downloadAll()
+        let record = legacy.store.fileLibrary.downloadedImages[0]
+        _ = try await legacy.store.fileLibrary.imageURL(record)
+        try expect(legacy.store.fileLibrary.remoteDeletionPlan(for: [old]) == nil,
+                   "legacy unversioned copies remain readable but cannot authorize files-page remote deletion")
+        await legacy.store.deleteDownloadedRemote(confirmedNames: [], confirmedImages: [record], confirmedBase: legacy.base,
+            confirmedConnection: legacy.store.fileLibrary.connectionID)
+        try expect(await legacy.transport.deletes().isEmpty,
+                   "combined remote deletion also refuses unversioned copies until redownloaded")
+    }
+
 }

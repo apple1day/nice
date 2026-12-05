@@ -137,7 +137,7 @@ private func byteLabel(_ bytes: Int64) -> String {
             Button("连接 / 刷新") { Task { await store.refresh() } }
                 .disabled(!files.canStartMediaBatch)
         }
-        .disabled(gate.busy || gate.loading)
+        .disabled(gate.busy || gate.loading || files.batchLocked)
     }
 }
 
@@ -179,10 +179,14 @@ private func byteLabel(_ bytes: Int64) -> String {
     @State private var remoteSelection = Set<String>()
     @State private var remoteImages: [StoredFile] = []
     @State private var remoteBase: URL?
+    @State private var remoteConnection: UUID?
 
     private var unavailable: Bool { gate.busy || gate.loading || !files.canStartMediaBatch }
     private var pendingCount: Int { catalog.pendingCount + files.pendingImageCount }
-    private var downloadedCount: Int { catalog.downloadedCount + files.downloadedImageCount }
+    private var deletableImages: [StoredFile] {
+        files.remoteDeletionPlan(for: files.catalog.filter(\.isImage))?.records ?? []
+    }
+    private var downloadedCount: Int { catalog.downloadedCount + deletableImages.count }
 
     var body: some View {
         Button("一键下载全部视频和图片") { confirmDownload = true }
@@ -196,8 +200,9 @@ private func byteLabel(_ bytes: Int64) -> String {
 
         Button(role: .destructive) {
             remoteSelection = catalog.downloadedNames
-            remoteImages = files.downloadedImages
+            remoteImages = deletableImages
             remoteBase = try? store.server.base()
+            remoteConnection = files.connectionID
             confirmRemote = true
         } label: {
             Text("删除已经下载的远程视频和图片（\(downloadedCount)）")
@@ -208,9 +213,11 @@ private func byteLabel(_ bytes: Int64) -> String {
                 let confirmed = remoteSelection
                 let images = remoteImages
                 let base = remoteBase
+                let connection = remoteConnection
                 Task {
                     await store.deleteDownloadedRemote(confirmedNames: confirmed,
-                                                       confirmedImages: images, confirmedBase: base)
+                                                       confirmedImages: images, confirmedBase: base,
+                                                       confirmedConnection: connection)
                 }
             }
             Button("取消", role: .cancel) {}
@@ -265,10 +272,16 @@ private func byteLabel(_ bytes: Int64) -> String {
                         HStack {
                             Text("下载中 \(Int(model.progress * 100))%").font(.caption)
                             Spacer()
-                            if !model.batchLocked { Button("取消下载") { model.cancel() } }
+                            if !model.batchLocked || model.downloadingImages {
+                                Button("取消下载") { model.cancel() }
+                            }
                         }
                     } else if let record = model.localCopy(of: file) {
                         Button("查看图片") { selected = record }
+                        if file.version == nil {
+                            Text("更新服务端并重新下载后，可同时清理远程图片。")
+                                .font(.caption).foregroundColor(.secondary)
+                        }
                     } else {
                         if let failure = model.failures[file.name] {
                             Text(failure).font(.caption).foregroundColor(.secondary)

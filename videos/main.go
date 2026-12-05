@@ -45,7 +45,7 @@ var videoExts = map[string]string{
 	".avi":  "video/x-msvideo",
 	".mkv":  "video/x-matroska",
 	".flv":  "video/x-flv",
-	".wmv": "video/x-ms-wmv",
+	".wmv":  "video/x-ms-wmv",
 	".ts":   "video/mp2t",
 	".m3u8": "application/vnd.apple.mpegurl",
 }
@@ -503,8 +503,9 @@ func logRequest(next http.Handler) http.Handler {
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, If-Match")
+		w.Header().Set("Access-Control-Expose-Headers", "ETag")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return

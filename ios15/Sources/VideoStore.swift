@@ -504,14 +504,15 @@ private enum RemoteMediaItem {
         return request
     }
 
-    func deleteDownloadedRemote(confirmedNames: Set<String>, confirmedImages: [StoredFile] = [], confirmedBase: URL? = nil) async {
+    func deleteDownloadedRemote(confirmedNames: Set<String>, confirmedImages: [StoredFile] = [], confirmedBase: URL? = nil, confirmedConnection: UUID? = nil) async {
         guard begin(.deleteRemote) else { return }
         defer { finish() }
         guard let owner = fileLibrary.beginMediaBatch() else { activity.message = fileLibrary.message; return }
         defer { fileLibrary.endMediaBatch(owner) }
         do {
             let base = try connectedBase()
-            guard let confirmedBase = confirmedBase, try FilePolicy.server(confirmedBase) == base else {
+            guard let confirmedBase = confirmedBase, let confirmedConnection = confirmedConnection,
+                  confirmedConnection == fileLibrary.connectionID, try FilePolicy.server(confirmedBase) == base else {
                 throw Failure(message: "服务器或确认信息已变化，请重新确认需要删除的视频和图片")
             }
             let token = catalogToken
@@ -527,14 +528,14 @@ private enum RemoteMediaItem {
             var skipped = 0
             var failures: [String] = []
             deletions: for item in queue {
-                if shouldStopBatch(base: base) { skipped += queue.count - processed; break }
+                if shouldStopBatch(base: base) || confirmedConnection != fileLibrary.connectionID { skipped += queue.count - processed; break }
                 activity.current = item.title
                 do {
                     switch item {
                     case .video(let entry):
                         let request = try remoteDeleteRequest(entry.video, base: base)
                         guard try await files.verified(entry) else { skipped += 1; processed += 1; continue }
-                        guard !shouldStopBatch(base: base), catalogToken == token else {
+                        guard !shouldStopBatch(base: base), catalogToken == token, confirmedConnection == fileLibrary.connectionID else {
                             skipped += queue.count - processed
                             break deletions
                         }
@@ -544,7 +545,7 @@ private enum RemoteMediaItem {
                         }
                         deletedVideos.insert(entry.filename)
                     case .image(let record):
-                        guard record.file.size > 0, record.server == base.absoluteString,
+                        guard record.file.size > 0, record.file.version != nil, record.server == base.absoluteString,
                               fileLibrary.hasCatalog(for: base), fileLibrary.downloadedImages.contains(record) else {
                             skipped += 1; processed += 1; continue
                         }

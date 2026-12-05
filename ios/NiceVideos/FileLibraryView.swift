@@ -3,12 +3,21 @@ import Combine
 import ImageIO
 import UIKit
 
+private enum LibraryFileFilter: String, CaseIterable, Identifiable {
+    case all = "全部", images = "图片", other = "其他文件"
+    var id: String { rawValue }
+    func matches(_ file: LibraryFile) -> Bool {
+        self == .all || (self == .images ? file.isImage : !file.isImage)
+    }
+}
+
 struct FileLibraryTab: View {
     @ObservedObject var videoStore: VideoStore
+    var initiallyShowingServer = false
     @StateObject private var files = FileLibraryStore.shared
 
     var body: some View {
-        FileLibraryView(store: files)
+        FileLibraryView(store: files, showingServer: initiallyShowingServer)
             .onReceive(videoStore.$server.removeDuplicates()) { files.selectServer($0) }
     }
 }
@@ -18,14 +27,21 @@ struct FileLibraryView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var showingServer = false
     @State private var search = ""
+    @State private var filter = LibraryFileFilter.all
     @State private var pendingDeletion: LibraryFileRecord?
+    @State private var pendingRemoteDeletion: FileRemoteDeletionPlan?
     @State private var preview: LibraryFileRecord?
 
+    init(store: FileLibraryStore, showingServer: Bool = false) {
+        self.store = store
+        _showingServer = State(initialValue: showingServer)
+    }
+
     private var localFiles: [LibraryFileRecord] {
-        store.records.filter { search.isEmpty || $0.file.name.localizedCaseInsensitiveContains(search) }
+        store.records.filter { filter.matches($0.file) && (search.isEmpty || $0.file.name.localizedCaseInsensitiveContains(search)) }
     }
     private var serverFiles: [LibraryFile] {
-        store.catalog.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
+        store.catalog.filter { filter.matches($0) && (search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)) }
     }
 
     var body: some View {
@@ -37,8 +53,13 @@ struct FileLibraryView: View {
                 }
                 .pickerStyle(.segmented)
                 .accessibilityIdentifier("fileLibraryLocation")
+                Picker("文件类型", selection: $filter) {
+                    ForEach(LibraryFileFilter.allCases) { item in Text(item.rawValue).tag(item) }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("fileLibraryType")
             } footer: {
-                Text("图片下载后可查看；其他文件仅保存。删除仅清理本机。下载期间请保持 App 在前台。")
+                Text("图片下载后可离线查看。远程已下载图片可单独清理，本地副本保留；其他文件仅保存和本地删除。下载期间请保持 App 在前台。")
             }
             if let problem = store.storageMessage {
                 Section { Text(problem).foregroundStyle(.red) }
@@ -46,15 +67,34 @@ struct FileLibraryView: View {
             if let notice = store.notice {
                 Section { Text(notice).font(.footnote).foregroundStyle(.secondary).accessibilityIdentifier("fileLibraryNotice") }
             }
-            if showingServer { remoteSection }
-            else { localSection }
+            if store.imageBatchRunning {
+                Section {
+                    ProgressView("正在批量下载图片，剩余排队 \(store.queuedImageCount) 张")
+                    Button("停止后续图片下载") { store.stopImageQueue() }
+                        .disabled(store.queuedImageCount == 0)
+                        .accessibilityIdentifier("stopImageDownloadQueue")
+                    Text("已开始的下载可在对应图片行取消。切换服务器会停止剩余排队。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if store.deletingRemote {
+                Section {
+                    ProgressView(store.remoteDeletionMessage ?? "正在删除远程图片…")
+                    Button("停止后续删除") { store.stopRemoteDeletion() }
+                        .accessibilityIdentifier("stopRemoteImageDeletion")
+                }
+            }
+            if showingServer {
+                imageBatchSection
+                remoteSection
+            } else { localSection }
         }
-        .navigationTitle("文件")
+        .navigationTitle("图片与文件")
         .searchable(text: $search, prompt: "搜索文件名")
         .toolbar {
             if showingServer {
                 Button { store.refresh() } label: { Label("刷新", systemImage: "arrow.clockwise") }
-                    .disabled(store.server.isEmpty || store.loading)
+                    .disabled(store.server.isEmpty || store.loading || store.deletingRemote)
                     .accessibilityIdentifier("refreshFileLibrary")
             }
         }
@@ -67,12 +107,46 @@ struct FileLibraryView: View {
         } message: { record in
             Text("\(record.file.name)\n将清理本机文件和下载记录，服务器原文件保留。")
         }
+        .confirmationDialog("删除远程已下载图片？", isPresented: Binding(
+            get: { pendingRemoteDeletion != nil }, set: { if !$0 { pendingRemoteDeletion = nil } }
+        ), titleVisibility: .visible, presenting: pendingRemoteDeletion) { plan in
+            Button("删除远程图片（\(plan.records.count) 张）", role: .destructive) {
+                pendingRemoteDeletion = nil
+                Task { await store.deleteDownloadedRemoteImages(plan) }
+            }
+            Button("取消", role: .cancel) { pendingRemoteDeletion = nil }
+        } message: { plan in
+            Text("服务器：\(plan.server)\n将核验并删除已确认的 \(plan.records.count) 张远程原图，手机本地图片保留。未下载完成、本地缺失或内容已变化的图片会跳过。")
+        }
+        .onChange(of: store.server) { _, _ in pendingRemoteDeletion = nil }
         .sheet(item: $preview) { record in FileImagePreview(record: record, store: store) }
         .alert("文件操作失败", isPresented: Binding(
             get: { preview == nil && store.errorMessage != nil },
             set: { if !$0 { store.errorMessage = nil } }
         )) { Button("确定", role: .cancel) { store.errorMessage = nil } }
         message: { Text(store.errorMessage ?? "") }
+    }
+
+    private var imageBatchSection: some View {
+        let images = serverFiles.filter(\.isImage)
+        let plan = store.remoteDeletionPlan(for: serverFiles)
+        return Section {
+            Button { store.downloadImages(images) } label: {
+                Label("一键下载图片（\(images.count)）", systemImage: "arrow.down.circle")
+            }
+            .disabled(images.isEmpty || store.loading || store.imageBatchRunning || store.deletingRemote || store.storageMessage != nil)
+            .accessibilityIdentifier("downloadAllFileImages")
+            Button(role: .destructive) { pendingRemoteDeletion = plan } label: {
+                Label("删除远程已下载图片（\(plan.records.count)）", systemImage: "trash")
+            }
+            .disabled(plan.records.isEmpty || store.loading || store.imageBatchRunning || store.hasActiveTransfers || store.deletingRemote)
+            .accessibilityIdentifier("deleteDownloadedRemoteImages")
+            if images.contains(where: { $0.version == nil }) {
+                Text("此服务器的部分图片没有版本信息。可继续下载；更新服务端后重新下载，才能清理远程已下载图片。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        } header: { Text("图片批量操作") }
+        footer: { Text("只处理当前筛选和搜索结果中的图片，跳过已经下载的副本。普通文件不参加批量操作。") }
     }
 
     private var remoteSection: some View {
@@ -85,7 +159,7 @@ struct FileLibraryView: View {
                 if store.loading { ProgressView("正在读取文件列表…") }
                 if let message = store.catalogMessage {
                     Text(message).foregroundStyle(.secondary)
-                    Button("重试读取列表") { store.refresh() }.disabled(store.loading)
+                    Button("重试读取列表") { store.refresh() }.disabled(store.loading || store.deletingRemote)
                 }
                 if serverFiles.isEmpty && !store.loading && store.catalogMessage == nil {
                     Text(search.isEmpty ? "服务器暂无图片或其他文件" : "没有匹配的文件").foregroundStyle(.secondary)
@@ -93,10 +167,21 @@ struct FileLibraryView: View {
                 ForEach(serverFiles) { file in
                     VStack(alignment: .leading, spacing: 10) {
                         details(file)
-                        if let record = store.record(for: file) { actions(record) }
+                        if let record = store.record(for: file) {
+                            actions(record)
+                            if record.state == .complete, file.isImage, file.version != nil {
+                                Button(role: .destructive) {
+                                    pendingRemoteDeletion = store.remoteDeletionPlan(for: [file])
+                                } label: { Label("删除远程图片", systemImage: "server.rack") }
+                                .buttonStyle(.borderless)
+                                .disabled(store.loading || store.imageBatchRunning || store.hasActiveTransfers || store.deletingRemote)
+                                .accessibilityIdentifier("deleteRemoteImage." + file.name)
+                            }
+                        }
                         else {
                             Button { store.download(file) } label: { Label("下载", systemImage: "arrow.down.circle") }
                                 .buttonStyle(.borderless)
+                                .disabled(store.deletingRemote || store.imageBatchRunning)
                                 .accessibilityIdentifier("downloadFile." + file.name)
                         }
                     }.padding(.vertical, 4)
@@ -110,7 +195,7 @@ struct FileLibraryView: View {
             if localFiles.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Label(search.isEmpty ? "还没有本地文件" : "没有匹配的文件", systemImage: "folder")
-                    if search.isEmpty { Text("在上方切换到服务器，下载图片和其他文件。") }
+                    if search.isEmpty { Text("在上方切换到服务器，下载图片和其他文件；也可调整文件类型筛选。") }
                 }.foregroundStyle(.secondary)
             }
             ForEach(localFiles) { record in
@@ -159,10 +244,12 @@ struct FileLibraryView: View {
                     .accessibilityIdentifier("cancelFileDownload." + record.file.name)
             } else if record.state == .failed || record.state == .missing {
                 Button { store.retry(record) } label: { Label("重新下载", systemImage: "arrow.clockwise") }
+                    .disabled(store.deletingRemote || store.imageBatchRunning)
                     .accessibilityIdentifier("retryFileDownload." + record.file.name)
             }
             Spacer(minLength: 0)
-            Button(role: .destructive) { pendingDeletion = record } label: { Label("删除", systemImage: "trash") }
+            Button(role: .destructive) { pendingDeletion = record } label: { Label("删除本地", systemImage: "trash") }
+                .disabled(store.deletingRemote)
                 .accessibilityLabel("删除本地文件 " + record.file.name)
                 .accessibilityIdentifier("deleteLocalFile." + record.file.name)
         }
@@ -223,6 +310,7 @@ private struct FileImagePreview: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button(role: .destructive) { confirmingDeletion = true } label: { Label("删除", systemImage: "trash") }
+                        .disabled(store.deletingRemote)
                         .accessibilityIdentifier("deletePreviewImage")
                 }
             }
