@@ -211,7 +211,8 @@ private actor PausedStorage: FileLibraryStoring {
         store.download(original, base: serverA)
         try await eventually("download reaches the shared media transport") { await transport.requestCount() == 1 }
         let request = await transport.request(at: 0)
-        let staged = root.appendingPathComponent("install-\(switchServer)-\(failInstall)")
+        // Keep staging distinct from the Install-* folder on case-insensitive APFS.
+        let staged = root.appendingPathComponent("staged-install-\(switchServer)-\(failInstall).download")
         try Data([1, 2, 3, 4]).write(to: staged)
         let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
         await transport.finish(.success((staged, response)))
