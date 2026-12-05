@@ -165,7 +165,7 @@ private actor MarkPreferences {
 }
 
 enum OperationKind {
-    case idle, download, deleteLocal, deleteRemote
+    case idle, download, importLocal, deleteLocal, deleteRemote
 }
 
 @MainActor final class GateState: ObservableObject {
@@ -186,22 +186,28 @@ enum OperationKind {
     @Published fileprivate(set) var loading = false
     var deletingRemote: Bool { mode == .deleteRemote }
     var deletingLocal: Bool { mode == .deleteLocal }
+    var importingLocal: Bool { mode == .importLocal }
 }
 
 @MainActor final class Store: ObservableObject {
     let catalog = CatalogState()
     let library = LibraryState()
-    let marks = MarkState()
+    let marks: MarkState
     let activity = ActivityState()
     let gate = GateState()
     let server = ServerState()
-    private let files = VideoFiles()
+    private let files: VideoFiles
     private var catalogBase: URL?
     private var libraryRevision = 0
     private var scanTask: Task<Bool, Never>?
 
+    init(files: VideoFiles = VideoFiles(), markSuiteName: String? = nil) {
+        self.files = files
+        marks = MarkState(suiteName: markSuiteName)
+    }
+
     private func begin(_ mode: OperationKind) -> Bool {
-        guard gate.mode == .idle, !gate.loading || mode == .deleteLocal else { return false }
+        guard gate.mode == .idle, !gate.loading || mode == .deleteLocal || mode == .importLocal else { return false }
         gate.mode = mode
         activity.mode = mode
         activity.message = ""
@@ -303,6 +309,24 @@ enum OperationKind {
         record(item)
     }
 
+    func show(_ error: Error) { activity.message = error.localizedDescription }
+
+    func importVideo(_ source: URL) async {
+        guard begin(.importLocal) else { return }
+        defer { finish() }
+        activity.current = source.lastPathComponent
+        do {
+            let item = try await files.importVideo(source)
+            record(item)
+            activity.message = "已导入：\(item.displayName)"
+        } catch { activity.message = error.localizedDescription }
+    }
+
+    func playbackURL(_ item: LocalVideo) async throws -> URL {
+        guard gate.mode != .deleteLocal else { throw Failure(message: "正在清理本地视频，请稍后再试") }
+        return try await files.playbackURL(item)
+    }
+
     func download(_ entry: CatalogEntry) async {
         guard catalog.contains(entry), begin(.download) else { return }
         defer { finish() }
@@ -400,10 +424,31 @@ enum OperationKind {
     func deleteMarked() async { await deleteLocal(onlyMarked: true) }
     func deleteAll() async { await deleteLocal(onlyMarked: false) }
 
+    func delete(_ item: LocalVideo) async {
+        guard begin(.deleteLocal) else { return }
+        defer { finish() }
+        guard library.byName[item.name] == item else {
+            activity.message = "此视频已改变或删除，请刷新后重试"
+            return
+        }
+        let removed = await removeLocal([item])
+        activity.message = removed == 1 ? "已删除本地视频：\(item.displayName)" : "视频已改变或删除失败，请刷新列表后重试"
+    }
+
     private func deleteLocal(onlyMarked: Bool) async {
         guard begin(.deleteLocal) else { return }
         defer { finish() }
         let items = onlyMarked ? marks.names.compactMap { library.byName[$0] } : library.items
+        let removed = await removeLocal(items)
+        let failed = items.count - removed
+        if onlyMarked {
+            activity.message = "已删除待删除视频 \(removed) 个，失败 \(failed) 个"
+        } else {
+            activity.message = failed == 0 ? "已清理本地视频" : "部分文件删除失败：\(failed)"
+        }
+    }
+
+    private func removeLocal(_ items: [LocalVideo]) async -> Int {
         let removed = await files.remove(items)
         libraryRevision += 1
         let names = Set(removed.map(\.name))
@@ -412,12 +457,7 @@ enum OperationKind {
             catalog.match(library.byName)
             marks.reconcile(local: library.byName)
         }
-        let failed = items.count - removed.count
-        if failed > 0 { _ = await reconcileFiles() }
-        if onlyMarked {
-            activity.message = "已删除待删除视频 \(removed.count) 个，失败 \(failed) 个"
-        } else {
-            activity.message = failed == 0 ? "已清理本地下载" : "部分文件删除失败：\(failed)"
-        }
+        if removed.count < items.count { _ = await reconcileFiles() }
+        return removed.count
     }
 }
