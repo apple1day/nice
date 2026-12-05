@@ -1,10 +1,12 @@
-# iOS 1.3.15（27）图片下载与远程清理验收
+# iOS 1.3.16（28）图片下载与远程清理验收
 
 ## 自动化范围
 
 `FileLibraryTests` 覆盖编码文件名、图片类型策略、非法路径和跨源下载地址、不同服务器同名文件隔离、HTTP/Content-Length/实际字节不一致、0 字节文件、符号链接路径、删除持久化与晚回调、索引写入失败回滚、重启中断恢复、真实 URLSession 下载回调及重复启动去重、图片下采样上限与损坏图片。
 
 `FileRemoteDeletionTests` 验证旧版无版本清单兼容、同名同大小版本替换、ETag 和实际内容校验、同尺寸本地修改、编码删除地址、旧服务 HTML 200 响应拒绝、单次确认快照、跨服及 A→B→A 切换、异步核验后的下载实例重查、失败继续且保留本地副本。下载取消与批量队列、远程操作锁还通过 URLProtocol 测试覆盖。
+
+新增回归检查下载内容校验在后台执行且主线程保持响应、网络完成后等待校验提交、取消后重试不受旧结果覆盖、失效任务不能提交文件、校验凭据拒绝不同下载实例或替换文件，以及启动时仅清理遗留的私有下载暂存。
 
 `FileLibraryUITests/testImagesPreviewOrdinaryFilesDoNotAndDeletionNeedsConfirmation` 使用 `--ui-test-file-library`：隔离临时目录中生成 PNG 和 TXT；走正式列表、图片查看与删除流程，验证 TXT 没有图片入口、取消删除保留文件、确认删除仅删除指定记录、图片页删除后返回空列表。该 fixture 不联网，不使用用户下载目录。
 
@@ -20,7 +22,7 @@ xcodebuild test \
   -only-testing:NiceVideosUITests/FileLibraryUITests
 ```
 
-本次实现环境没有 Xcode；上述 XCTest 与 UI 用例需在 macOS CI 上执行，不能把源码静态检查当作模拟器通过记录。
+上述 XCTest 与 UI 用例由 macOS CI 执行，验证记录以对应提交的 Actions 结果为准，不能把源码静态检查当作模拟器通过记录。
 
 ## 真机与服务端联调
 

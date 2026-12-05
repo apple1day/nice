@@ -33,6 +33,47 @@ private final class RemoteImageTestProtocol: URLProtocol {
     }
 }
 
+private final class StagedValidationGate: @unchecked Sendable {
+    let entered: XCTestExpectation
+    let exited: XCTestExpectation
+    private let lock = NSLock()
+    private let releaseSignal = DispatchSemaphore(value: 0)
+    private var firstClaimed = false
+    private var location: URL?
+    private var mainThread: Bool?
+    private var returned = false
+
+    init(entered: XCTestExpectation, exited: XCTestExpectation) {
+        self.entered = entered
+        self.exited = exited
+    }
+
+    var stagedURL: URL? { lock.lock(); defer { lock.unlock() }; return location }
+    var startedOnMainThread: Bool? { lock.lock(); defer { lock.unlock() }; return mainThread }
+    var didReturn: Bool { lock.lock(); defer { lock.unlock() }; return returned }
+
+    // The test calls this after obtaining the proof, so cancellation cannot
+    // prevent a deliberately late successful return. Production ownership
+    // checks, rather than cancellation cooperation, must reject that result.
+    func holdFirst(_ url: URL) throws {
+        lock.lock()
+        guard !firstClaimed else { lock.unlock(); return }
+        firstClaimed = true
+        location = url
+        mainThread = Thread.isMainThread
+        lock.unlock()
+        entered.fulfill()
+        let result = releaseSignal.wait(timeout: .now() + 15)
+        lock.lock()
+        returned = true
+        lock.unlock()
+        exited.fulfill()
+        guard result == .success else { throw ClientError("Test validation gate timed out") }
+    }
+
+    func release() { releaseSignal.signal() }
+}
+
 final class FileRemoteDeletionTests: XCTestCase {
     private static let contentVersion = "3a6eb0790f39ac87c94f3856b2dd2c5d110e6811602261a9a923d3bb23adc8b7" // SHA-256("data")
     private static let editedVersion = "262121c5372be8af3ae6ff0d3d138d9e6e1249335222c7f0e02535e35073bb0b" // SHA-256("edit")
@@ -72,10 +113,25 @@ final class FileRemoteDeletionTests: XCTestCase {
         try storage.install(temp: temp, response: response, record: record)
     }
 
-    @MainActor private func store(storage: FileLibraryStorage) -> FileLibraryStore {
+    @MainActor private func store(storage: FileLibraryStorage,
+        validateStaged: @escaping @Sendable (URL, URLResponse?, LibraryFileRecord) throws -> ValidatedLibraryDownload = {
+            try FileLibraryStorage.validateDownload(temp: $0, response: $1, record: $2)
+        }) -> FileLibraryStore {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [RemoteImageTestProtocol.self]
-        return FileLibraryStore(storage: storage, configuration: configuration)
+        return FileLibraryStore(storage: storage, configuration: configuration, validateStaged: validateStaged)
+    }
+
+    private func validationGate() -> StagedValidationGate {
+        StagedValidationGate(entered: expectation(description: "staged validation started"),
+                             exited: expectation(description: "staged validation returned"))
+    }
+
+    @MainActor private func waitForStageRemoval(_ url: URL) async {
+        let removed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            !FileManager.default.fileExists(atPath: url.path)
+        }, object: nil)
+        await fulfillment(of: [removed], timeout: 10)
     }
 
     @MainActor private func respondToCatalogOrDownload(_ request: RemoteImageTestProtocol, files: [LibraryFile]) {
@@ -491,5 +547,152 @@ final class FileRemoteDeletionTests: XCTestCase {
         XCTAssertEqual(store.catalog, [otherImage])
         XCTAssertEqual(store.records, [local])
         XCTAssertEqual(try Data(contentsOf: disk.verifiedImageURL(for: local)), Data("data".utf8))
+    }
+
+    @MainActor func testStagedValidationRunsOffMainAndKeepsTheDownloadPendingUntilCommit() async throws {
+        let image = file()
+        let disk = try storage()
+        let gate = validationGate()
+        let store = self.store(storage: disk, validateStaged: { url, response, record in
+            let validated = try FileLibraryStorage.validateDownload(temp: url, response: response, record: record)
+            try gate.holdFirst(url)
+            return validated
+        })
+        RemoteImageTestProtocol.handler = { [self] request in respondToCatalogOrDownload(request, files: [image]) }
+        defer { gate.release(); store.invalidate(); RemoteImageTestProtocol.handler = nil }
+        await connect(store)
+        let committed = expectation(description: "validated image committed")
+        let subscription = store.$records.first { $0.contains { $0.state == .complete } }
+            .sink { _ in committed.fulfill() }
+        defer { subscription.cancel() }
+        store.downloadImages([image])
+        await fulfillment(of: [gate.entered], timeout: 10)
+        let heartbeat = expectation(description: "main queue responds while file validation is suspended")
+        DispatchQueue.main.async { heartbeat.fulfill() }
+        await fulfillment(of: [heartbeat], timeout: 5)
+        XCTAssertEqual(gate.startedOnMainThread, false)
+        XCTAssertFalse(gate.didReturn)
+        let pending = try XCTUnwrap(store.records.first)
+        XCTAssertEqual(pending.state, .downloading, pending.message ?? "")
+        XCTAssertTrue(store.isVerifying(pending))
+        XCTAssertTrue(store.hasActiveTransfers)
+        XCTAssertTrue(store.imageBatchRunning)
+        XCTAssertNil(store.errorMessage)
+        XCTAssertNil(try disk.verifiedURL(for: pending))
+        let stage = try XCTUnwrap(gate.stagedURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stage.path))
+        gate.release()
+        await fulfillment(of: [gate.exited, committed], timeout: 10)
+        let complete = try XCTUnwrap(store.records.first)
+        XCTAssertEqual(complete.state, .complete, complete.message ?? "")
+        XCTAssertFalse(store.isVerifying(complete))
+        XCTAssertFalse(store.hasActiveTransfers)
+        XCTAssertFalse(store.imageBatchRunning)
+        XCTAssertEqual(try Data(contentsOf: disk.verifiedImageURL(for: complete)), Data("data".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stage.path))
+    }
+
+    @MainActor func testCancelledValidationCannotInstallItsLateResultOverARetriedDownload() async throws {
+        let image = file()
+        let disk = try storage()
+        let gate = validationGate()
+        let store = self.store(storage: disk, validateStaged: { url, response, record in
+            let validated = try FileLibraryStorage.validateDownload(temp: url, response: response, record: record)
+            try gate.holdFirst(url)
+            return validated
+        })
+        RemoteImageTestProtocol.handler = { [self] request in respondToCatalogOrDownload(request, files: [image]) }
+        defer { gate.release(); store.invalidate(); RemoteImageTestProtocol.handler = nil }
+        await connect(store)
+        store.downloadImages([image])
+        await fulfillment(of: [gate.entered], timeout: 10)
+        let original = try XCTUnwrap(store.records.first)
+        let oldStage = try XCTUnwrap(gate.stagedURL)
+        store.cancel(original)
+        XCTAssertFalse(store.hasActiveTransfers)
+        XCTAssertFalse(store.imageBatchRunning)
+        XCTAssertFalse(store.isVerifying(original))
+        let retryCompleted = expectation(description: "replacement download committed before old validator returns")
+        let subscription = store.$records.first { records in
+            records.contains { $0.state == .complete && $0.taskToken != original.taskToken }
+        }.sink { _ in retryCompleted.fulfill() }
+        defer { subscription.cancel() }
+        store.retry(try XCTUnwrap(store.records.first))
+        await fulfillment(of: [retryCompleted], timeout: 10)
+        let replacement = try XCTUnwrap(store.records.first)
+        XCTAssertEqual(replacement.id, original.id)
+        XCTAssertNotEqual(replacement.taskToken, original.taskToken)
+        XCTAssertFalse(gate.didReturn)
+        gate.release()
+        await fulfillment(of: [gate.exited], timeout: 10)
+        await waitForStageRemoval(oldStage)
+        XCTAssertEqual(store.records, [replacement])
+        XCTAssertEqual(try disk.loadRecords(), [replacement])
+        XCTAssertEqual(try Data(contentsOf: disk.verifiedImageURL(for: replacement)), Data("data".utf8))
+        XCTAssertFalse(store.hasActiveTransfers)
+    }
+
+    @MainActor func testInvalidationRevokesPendingValidationAndCleansItsStagedCopy() async throws {
+        let image = file()
+        let disk = try storage()
+        let gate = validationGate()
+        let store = self.store(storage: disk, validateStaged: { url, response, record in
+            let validated = try FileLibraryStorage.validateDownload(temp: url, response: response, record: record)
+            try gate.holdFirst(url)
+            return validated
+        })
+        RemoteImageTestProtocol.handler = { [self] request in respondToCatalogOrDownload(request, files: [image]) }
+        defer { gate.release(); store.invalidate(); RemoteImageTestProtocol.handler = nil }
+        await connect(store)
+        store.downloadImages([image])
+        await fulfillment(of: [gate.entered], timeout: 10)
+        let pending = try XCTUnwrap(store.records.first)
+        let stage = try XCTUnwrap(gate.stagedURL)
+        store.invalidate()
+        XCTAssertFalse(store.hasActiveTransfers)
+        gate.release()
+        await fulfillment(of: [gate.exited], timeout: 10)
+        await waitForStageRemoval(stage)
+        XCTAssertNotEqual(store.records.first?.state, .complete)
+        XCTAssertNotEqual(try disk.loadRecords().first?.state, .complete)
+        XCTAssertNil(try disk.verifiedURL(for: pending))
+    }
+
+    func testValidatedDownloadCannotCommitForAnotherAttemptOrAReplacedStagedFile() throws {
+        let disk = try storage()
+        let pending = record(file(), state: .downloading)
+        let temporary = disk.root.appendingPathComponent("incoming.png")
+        try Data("data".utf8).write(to: temporary)
+        let stage = try disk.stageDownload(temp: temporary, record: pending)
+        let response = HTTPURLResponse(url: try FileLibraryPolicy.downloadURL(for: pending.file, server: server),
+            statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Length": "4", "ETag": "\"" + Self.contentVersion + "\""])!
+        let validated = try FileLibraryStorage.validateDownload(temp: stage, response: response, record: pending)
+        var replacement = pending
+        replacement.attempt = UUID().uuidString
+        XCTAssertThrowsError(try disk.installValidated(validated, record: replacement))
+        // Atomic replacement retains the same pathname and length but changes
+        // file identity after the expensive background content check completed.
+        try Data("edit".utf8).write(to: stage, options: .atomic)
+        XCTAssertThrowsError(try disk.installValidated(validated, record: pending))
+        XCTAssertNil(try disk.verifiedURL(for: pending))
+        XCTAssertEqual(try Data(contentsOf: stage), Data("edit".utf8))
+    }
+
+    @MainActor func testRestartCleansOnlyOwnedStagingFilesAndLeavesInterruptedDownloadRetryable() throws {
+        let disk = try storage()
+        let pending = record(file(), state: .downloading)
+        try disk.saveRecords([pending])
+        let temporary = disk.root.appendingPathComponent("interrupted.png")
+        try Data("data".utf8).write(to: temporary)
+        let stage = try disk.stageDownload(temp: temporary, record: pending)
+        let unrelated = stage.deletingLastPathComponent().appendingPathComponent("keep.txt")
+        try Data("keep".utf8).write(to: unrelated)
+        let reopenedDisk = try FileLibraryStorage(root: disk.root)
+        let reopenedStore = FileLibraryStore(storage: reopenedDisk)
+        defer { reopenedStore.invalidate() }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stage.path))
+        XCTAssertEqual(try Data(contentsOf: unrelated), Data("keep".utf8))
+        XCTAssertEqual(reopenedStore.records.first?.state, .failed)
+        XCTAssertNil(try reopenedDisk.verifiedURL(for: pending))
     }
 }

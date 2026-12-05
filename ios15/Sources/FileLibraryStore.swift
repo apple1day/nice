@@ -1,6 +1,17 @@
 import Combine
 import Foundation
 
+protocol FileLibraryStoring: Sendable {
+    func scan() async throws -> [StoredFile]
+    func localURL(_ record: StoredFile) async throws -> URL
+    func install(_ temporary: URL, response: HTTPURLResponse, file: LibraryFile,
+                 server base: URL, installationID: UUID) async throws -> StoredFile
+    func remove(_ record: StoredFile) async throws
+    func remoteImageDeleteRequest(_ record: StoredFile, server base: URL) async throws -> URLRequest
+}
+
+extension FileStorage: FileLibraryStoring {}
+
 /// Owns one foreground transfer. URLSession's temporary file must be moved before
 /// its delegate callback returns; the storage actor then validates and installs it.
 private final class FileTransfer: NSObject, URLSessionDownloadDelegate {
@@ -199,12 +210,13 @@ final class URLSessionMediaTransport: MediaTransport {
     @Published private(set) var remoteNotice = ""
     @Published private(set) var connectionID = UUID()
 
-    private let storage: FileStorage
+    private let storage: FileLibraryStoring
     private let transport: MediaTransport
     private var connectedBase: URL?
     private var catalogToken = UUID()
     private var batchToken: UUID?
     private var downloadToken: UUID?
+    @Published private var installingToken: UUID?
     private var transferTask: Task<StoredFile, Error>?
     private var storageRevision = 0
     private var scanTask: Task<Bool, Never>?
@@ -215,7 +227,7 @@ final class URLSessionMediaTransport: MediaTransport {
     private var stopImagesRequested = false
     private var pendingRefreshBase: URL?
 
-    init(storage: FileStorage = FileStorage(), transport: MediaTransport = URLSessionMediaTransport()) {
+    init(storage: FileLibraryStoring = FileStorage(), transport: MediaTransport = URLSessionMediaTransport()) {
         self.storage = storage
         self.transport = transport
     }
@@ -230,7 +242,9 @@ final class URLSessionMediaTransport: MediaTransport {
     var pendingImageCount: Int { pendingImages.count }
     var pendingImageBytes: Int64 { pendingImages.reduce(0) { $0 + $1.size } }
     var downloadedImageCount: Int { downloadedImages.count }
-    var busy: Bool { batchLocked || activeID != nil || downloadingImages || deletingRemote || !deletingIDs.isEmpty }
+    var busy: Bool {
+        batchLocked || activeID != nil || installingToken != nil || downloadingImages || deletingRemote || !deletingIDs.isEmpty
+    }
     var canStartMediaBatch: Bool { !busy && !loading }
 
     func hasCatalog(for base: URL) -> Bool { catalogReady && connectedBase == (try? FilePolicy.server(base)) }
@@ -251,11 +265,12 @@ final class URLSessionMediaTransport: MediaTransport {
     }
 
     func serverChanged() {
+        // Invalidate deferred work before cancellation can release the busy gate.
+        connectionID = UUID()
+        pendingRefreshBase = nil
         stopImagesRequested = true
         imageBatchTask?.cancel()
         cancelTransfer()
-        connectionID = UUID()
-        pendingRefreshBase = nil
         catalogToken = UUID()
         connectedBase = nil
         catalogReady = false
@@ -418,7 +433,7 @@ final class URLSessionMediaTransport: MediaTransport {
 
     private func startDownload(_ file: LibraryFile, base originalBase: URL, owner: UUID?) throws -> Task<StoredFile, Error> {
         let base = try FilePolicy.server(originalBase)
-        guard activeID == nil, !loading, deletingIDs.isEmpty,
+        guard activeID == nil, installingToken == nil, !loading, deletingIDs.isEmpty,
               batchToken == owner, batchLocked == (owner != nil) else {
             throw FileFailure(message: "文件任务进行中，请稍后重试")
         }
@@ -440,6 +455,10 @@ final class URLSessionMediaTransport: MediaTransport {
     }
 
     private func performDownload(_ file: LibraryFile, base: URL, request: URLRequest, token: UUID) async throws -> StoredFile {
+        defer {
+            if installingToken == token { installingToken = nil }
+            resumeRefreshIfNeeded()
+        }
         do {
             let (temporary, response) = try await transport.download(for: request, expectedSize: file.size) { [weak self] value in
                 Task { @MainActor in
@@ -451,6 +470,9 @@ final class URLSessionMediaTransport: MediaTransport {
                 try? FileManager.default.removeItem(at: temporary)
                 throw CancellationError()
             }
+            // Keep cancellation busy until an in-flight install, rollback and
+            // reconciliation finish. The shared media lock can then be released safely.
+            installingToken = token
             let record = try await storage.install(temporary, response: response, file: file,
                                                    server: base, installationID: token)
             storageRevision += 1
@@ -476,7 +498,6 @@ final class URLSessionMediaTransport: MediaTransport {
             activeID = nil
             transferTask = nil
             if catalogToken == catalogVersion { message = "下载完成：\(file.name)" }
-            resumeRefreshIfNeeded()
             return record
         } catch {
             if downloadToken == token {
@@ -486,13 +507,17 @@ final class URLSessionMediaTransport: MediaTransport {
                 progress = 0
                 failures[file.name] = error is CancellationError ? "已取消，可重新下载" : error.localizedDescription
                 message = failures[file.name]!
-                resumeRefreshIfNeeded()
+            } else if installingToken == token {
+                // A canceled install may have failed or rolled back while this task
+                // was suspended on storage. Publish the reconciled local state first.
+                await scan()
             }
             throw error
         }
     }
 
     func cancel() {
+        defer { resumeRefreshIfNeeded() }
         if imageBatchOwner != nil {
             stopImagesRequested = true
             imageBatchTask?.cancel()
@@ -501,7 +526,6 @@ final class URLSessionMediaTransport: MediaTransport {
         }
         guard !batchLocked else { message = "请在下载页停止后续视频和图片"; return }
         cancelTransfer()
-        resumeRefreshIfNeeded()
     }
 
     private func cancelTransfer() {
@@ -517,7 +541,7 @@ final class URLSessionMediaTransport: MediaTransport {
     }
 
     func remove(_ record: StoredFile) async -> Bool {
-        guard !batchLocked, activeID != record.id, !deletingIDs.contains(record.id) else {
+        guard !batchLocked, installingToken == nil, activeID != record.id, !deletingIDs.contains(record.id) else {
             message = "任务进行中，暂不能删除本地文件"
             return false
         }
