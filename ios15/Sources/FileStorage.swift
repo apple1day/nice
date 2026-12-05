@@ -42,6 +42,11 @@ struct FileFailure: LocalizedError {
 enum FilePolicy {
     static let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "tif", "tiff", "avif"]
 
+    private struct ImageDeleteProof: Encodable {
+        let size: Int64
+        let sha256: String
+    }
+
     static func server(_ url: URL) throws -> URL {
         guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let scheme = parts.scheme?.lowercased(), ["http", "https"].contains(scheme),
@@ -76,6 +81,24 @@ enum FilePolicy {
         destination.path = "/api/file-download/" + file.name
         guard let url = destination.url else { throw FileFailure(message: "无法生成文件下载地址") }
         return url
+    }
+
+    /// The server deletes only when its current image matches this local copy.
+    /// The digest must come from FileStorage's verified, complete file read.
+    static func imageDeleteRequest(_ file: LibraryFile, server base: URL, sha256: String) throws -> URLRequest {
+        _ = try downloadURL(file, server: base)
+        guard file.isImage, file.size > 0, sha256.utf8.count == 64,
+              sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            throw FileFailure(message: "只能删除已有完整本地副本的服务器图片")
+        }
+        var destination = URLComponents(url: try server(base), resolvingAgainstBaseURL: false)!
+        destination.path = "/api/images/" + file.name
+        guard let url = destination.url else { throw FileFailure(message: "无法生成图片删除地址") }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        request.httpMethod = "DELETE"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(ImageDeleteProof(size: file.size, sha256: sha256))
+        return request
     }
 
     static func identity(_ file: LibraryFile, server base: URL) throws -> String {
@@ -137,6 +160,96 @@ actor FileStorage {
             throw FileFailure(message: "本地文件已移动或删除，请刷新列表")
         }
         return url(record)
+    }
+
+    /// This actor performs the bounded-memory hash off the main actor. The caller
+    /// keeps local deletion/replacement locked until the network request finishes.
+    /// No local bytes or index records are removed by this operation.
+    func remoteImageDeleteRequest(_ record: StoredFile, server base: URL) throws -> URLRequest {
+        try Task.checkCancellation()
+        try load()
+        let expectedServer = try FilePolicy.server(base)
+        guard records![record.id] == record, record.file.isImage, record.file.size > 0,
+              let recordedServer = URL(string: record.server),
+              (try? FilePolicy.server(recordedServer)) == expectedServer else {
+            throw FileFailure(message: "图片副本或服务器已变化，请刷新后重试")
+        }
+        try validate(record)
+
+        // Pin the real directory and open its child without following substituted
+        // links. O_NONBLOCK prevents an externally substituted FIFO from hanging.
+        let directory = Darwin.open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else { throw fileAccessError() }
+        defer { Darwin.close(directory) }
+        var directoryBefore = stat()
+        guard fstat(directory, &directoryBefore) == 0 else { throw fileAccessError() }
+        guard directoryBefore.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
+            throw FileFailure(message: "本地图片目录已变化，请重试")
+        }
+        var locationBefore = stat()
+        guard fstatat(directory, record.filename, &locationBefore, AT_SYMLINK_NOFOLLOW) == 0 else {
+            throw fileAccessError()
+        }
+        guard locationBefore.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              locationBefore.st_size == record.file.size else {
+            throw FileFailure(message: "本地图片缺失、不完整或已变成链接，保留服务器图片")
+        }
+        let descriptor = openat(directory, record.filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { throw fileAccessError() }
+        defer { Darwin.close(descriptor) }
+        var before = stat()
+        guard fstat(descriptor, &before) == 0 else { throw fileAccessError() }
+        guard sameFileSnapshot(before, locationBefore) else {
+            throw FileFailure(message: "本地图片正在变化，保留服务器图片")
+        }
+
+        var hash = SHA256()
+        var buffer = [UInt8](repeating: 0, count: 1024 * 1024)
+        var total: Int64 = 0
+        while true {
+            try Task.checkCancellation()
+            let count = buffer.withUnsafeMutableBytes { Darwin.read(descriptor, $0.baseAddress!, $0.count) }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw fileAccessError()
+            }
+            if count == 0 { break }
+            guard Int64(count) <= record.file.size - total else {
+                throw FileFailure(message: "本地图片大小已变化，保留服务器图片")
+            }
+            total += Int64(count)
+            hash.update(data: Data(buffer.prefix(count)))
+        }
+        var after = stat()
+        var locationAfter = stat()
+        guard fstat(descriptor, &after) == 0,
+              fstatat(directory, record.filename, &locationAfter, AT_SYMLINK_NOFOLLOW) == 0 else {
+            throw fileAccessError()
+        }
+        guard total == record.file.size, sameFileSnapshot(before, after), sameFileSnapshot(before, locationAfter),
+              let currentDirectory = try metadata(folder),
+              currentDirectory.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
+              currentDirectory.st_dev == directoryBefore.st_dev,
+              currentDirectory.st_ino == directoryBefore.st_ino else {
+            throw FileFailure(message: "核验期间本地图片已变化，保留服务器图片")
+        }
+        try Task.checkCancellation()
+        let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        return try FilePolicy.imageDeleteRequest(record.file, server: expectedServer, sha256: digest)
+    }
+
+    private func sameFileSnapshot(_ lhs: stat, _ rhs: stat) -> Bool {
+        lhs.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG)
+            && lhs.st_dev == rhs.st_dev && lhs.st_ino == rhs.st_ino
+            && lhs.st_mode == rhs.st_mode && lhs.st_nlink == rhs.st_nlink && lhs.st_size == rhs.st_size
+            && lhs.st_mtimespec.tv_sec == rhs.st_mtimespec.tv_sec
+            && lhs.st_mtimespec.tv_nsec == rhs.st_mtimespec.tv_nsec
+            && lhs.st_ctimespec.tv_sec == rhs.st_ctimespec.tv_sec
+            && lhs.st_ctimespec.tv_nsec == rhs.st_ctimespec.tv_nsec
+    }
+
+    private func fileAccessError() -> FileFailure {
+        FileFailure(message: "无法核验本地图片（系统错误 \(errno)），保留服务器图片")
     }
 
     func install(_ temporary: URL, response: HTTPURLResponse, file: LibraryFile,

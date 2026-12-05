@@ -4,7 +4,8 @@ import UIKit
 
 @MainActor struct FilesPage: View {
     @ObservedObject var server: ServerState
-    @StateObject private var model = FileLibraryStore()
+    @ObservedObject var model: FileLibraryStore
+    @ObservedObject var gate: GateState
     @Environment(\.scenePhase) private var scenePhase
     @State private var localOnly = false
     @State private var selectedImage: StoredFile?
@@ -29,17 +30,18 @@ import UIKit
                 Section(header: Text("服务器")) {
                     TextField("服务器地址", text: $server.address)
                         .autocapitalization(.none).disableAutocorrection(true).keyboardType(.URL)
+                        .disabled(gate.busy || gate.loading || model.batchLocked)
                     Button("连接 / 刷新") { Task { await refresh() } }
-                        .disabled(model.loading)
+                        .disabled(gate.busy || gate.loading || !model.canStartMediaBatch)
                     if model.loading { ProgressView("正在读取文件列表") }
-                    Text("与视频页使用相同服务器。图片下载后可查看，其他文件只保存和删除。")
+                    Text("与下载页共用图片列表和下载记录；普通文件可在这里单独下载。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
                 Section(header: Text("图片与其他文件")) {
                     if model.catalog.isEmpty && !model.loading {
                         Text("没有可下载的文件").foregroundColor(.secondary)
                     }
-                    ForEach(model.catalog) { file in remoteRow(file) }
+                    ForEach(model.catalogReady ? model.catalog : []) { file in remoteRow(file) }
                 }
             }
         }
@@ -47,17 +49,15 @@ import UIKit
         .buttonStyle(.borderless)
         .task {
             await model.scan()
-            await refresh()
         }
         .refreshable {
             if localOnly { await model.scan() } else { await refresh() }
         }
-        .onChange(of: server.address) { _ in model.serverChanged() }
         .onChange(of: scenePhase) { phase in
             if phase == .active { Task { await model.scan() } }
         }
         .sheet(item: $selectedImage) { record in
-            FileImageViewer(record: record, model: model)
+            FileImageViewer(record: record, model: model, gate: gate)
         }
         .alert("删除本地文件？", isPresented: Binding(
             get: { deletion != nil }, set: { if !$0 { deletion = nil } }
@@ -70,6 +70,7 @@ import UIKit
     }
 
     private func refresh() async {
+        guard !gate.busy, !gate.loading, !model.batchLocked else { return }
         do { await model.refresh(base: try server.base()) }
         catch { model.show(error) }
     }
@@ -85,7 +86,7 @@ import UIKit
                 HStack {
                     Text("下载中 \(Int(model.progress * 100))%").font(.caption)
                     Spacer()
-                    Button("取消下载") { model.cancel() }
+                    if !model.batchLocked { Button("取消下载") { model.cancel() } }
                 }
             } else if let saved = saved {
                 HStack {
@@ -95,7 +96,7 @@ import UIKit
                     Button(role: .destructive) { deletion = saved } label: {
                         Label("删除", systemImage: "trash")
                     }
-                    .disabled(model.deletingIDs.contains(saved.id))
+                    .disabled(gate.busy || model.batchLocked || model.deletingIDs.contains(saved.id))
                 }
             } else {
                 if let failure = model.failures[file.name] {
@@ -105,7 +106,7 @@ import UIKit
                     do { model.download(file, base: try server.base()) }
                     catch { model.show(error) }
                 }
-                .disabled(model.activeID != nil || model.loading)
+                .disabled(gate.busy || gate.loading || !model.canStartMediaBatch)
             }
         }
         .padding(.vertical, 4)
@@ -123,7 +124,7 @@ import UIKit
                 Button(role: .destructive) { deletion = record } label: {
                     Label("删除", systemImage: "trash")
                 }
-                .disabled(model.deletingIDs.contains(record.id))
+                .disabled(gate.busy || model.batchLocked || model.deletingIDs.contains(record.id))
             }
         }
         .padding(.vertical, 4)
@@ -158,9 +159,10 @@ private enum FileImageDecoder {
     }
 }
 
-@MainActor private struct FileImageViewer: View {
+@MainActor struct FileImageViewer: View {
     let record: StoredFile
     @ObservedObject var model: FileLibraryStore
+    @ObservedObject var gate: GateState
     @Environment(\.dismiss) private var dismiss
     @State private var image: UIImage?
     @State private var error = ""
@@ -190,7 +192,7 @@ private enum FileImageDecoder {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button(role: .destructive) { confirmingDeletion = true } label: {
                         Label("删除", systemImage: "trash")
-                    }.disabled(model.deletingIDs.contains(record.id))
+                    }.disabled(gate.busy || model.batchLocked || model.deletingIDs.contains(record.id))
                 }
             }
             .alert("删除本地图片？", isPresented: $confirmingDeletion) {

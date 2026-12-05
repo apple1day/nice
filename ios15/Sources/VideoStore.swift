@@ -189,6 +189,26 @@ enum OperationKind {
     var importingLocal: Bool { mode == .importLocal }
 }
 
+private enum MediaBatchItem {
+    case video(CatalogEntry), image(LibraryFile)
+    var title: String {
+        switch self {
+        case .video(let entry): return "视频：" + entry.video.name
+        case .image(let file): return "图片：" + file.name
+        }
+    }
+}
+
+private enum RemoteMediaItem {
+    case video(CatalogEntry), image(StoredFile)
+    var title: String {
+        switch self {
+        case .video(let entry): return "视频：" + entry.video.name
+        case .image(let record): return "图片：" + record.file.name
+        }
+    }
+}
+
 @MainActor final class Store: ObservableObject {
     let catalog = CatalogState()
     let library = LibraryState()
@@ -196,18 +216,33 @@ enum OperationKind {
     let activity = ActivityState()
     let gate = GateState()
     let server = ServerState()
+    let fileLibrary: FileLibraryStore
+    private let transport: MediaTransport
+    private var serverSubscription: AnyCancellable?
+    private var catalogToken = UUID()
+    private var videoCatalogMessage = ""
     private let files: VideoFiles
     private var catalogBase: URL?
     private var libraryRevision = 0
     private var scanTask: Task<Bool, Never>?
 
-    init(files: VideoFiles = VideoFiles(), markSuiteName: String? = nil) {
+    init(files: VideoFiles = VideoFiles(), markSuiteName: String? = nil,
+         fileStorage: FileStorage = FileStorage(), transport: MediaTransport = URLSessionMediaTransport()) {
         self.files = files
+        self.transport = transport
+        fileLibrary = FileLibraryStore(storage: fileStorage, transport: transport)
         marks = MarkState(suiteName: markSuiteName)
+        serverSubscription = server.$address.dropFirst().removeDuplicates().sink { [weak self] _ in
+            self?.serverChanged()
+        }
     }
 
     private func begin(_ mode: OperationKind) -> Bool {
         guard gate.mode == .idle, !gate.loading || mode == .deleteLocal || mode == .importLocal else { return false }
+        guard fileLibrary.canStartMediaBatch else {
+            activity.message = "文件任务进行中，请稍后重试"
+            return false
+        }
         gate.mode = mode
         activity.mode = mode
         activity.message = ""
@@ -222,7 +257,22 @@ enum OperationKind {
         gate.mode = .idle
     }
 
-    func scan() async { _ = await reconcileFiles() }
+    func scan() async {
+        async let imageFiles = fileLibrary.scan()
+        _ = await reconcileFiles()
+        _ = await imageFiles
+    }
+
+    func serverChanged() {
+        catalogToken = UUID()
+        catalogBase = nil
+        videoCatalogMessage = ""
+        catalog.replace([], local: library.byName)
+        if gate.mode == .download || gate.mode == .deleteRemote { activity.stopRequested = true }
+        fileLibrary.serverChanged()
+        gate.loading = false
+        activity.loading = false
+    }
 
     private func reconcileFiles() async -> Bool {
         if let scanTask = scanTask { return await scanTask.value }
@@ -255,36 +305,74 @@ enum OperationKind {
     }
 
     func refresh() async {
-        guard !gate.busy, !gate.loading else { return }
+        guard !gate.busy, !gate.loading, fileLibrary.canStartMediaBatch else { return }
+        let token = UUID()
+        catalogToken = token
         gate.loading = true
         activity.loading = true
         activity.message = ""
+        videoCatalogMessage = ""
+        catalogBase = nil
+        catalog.replace([], local: library.byName)
         defer {
-            activity.loading = false
-            gate.loading = false
-        }
-        async let localReady = reconcileFiles()
-        do {
-            let base = try server.base()
-            if base != catalogBase {
-                catalogBase = nil
-                catalog.replace([], local: library.byName)
+            if catalogToken == token {
+                activity.loading = false
+                gate.loading = false
             }
-            let (data, response) = try await URLSession.shared.data(from: base.appendingPathComponent("api/videos"))
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Failure(message: "列表请求失败") }
-            let entries = try await files.catalog(data: data, base: base)
+        }
+        do {
+            let base = try FilePolicy.server(server.base())
+            async let localReady = reconcileFiles()
+            async let imagesReady = fileLibrary.refresh(base: base)
+            do {
+                let url = base.appendingPathComponent("api/videos")
+                let (data, response) = try await transport.data(for: URLRequest(url: url))
+                guard catalogToken == token else { return }
+                guard response.statusCode == 200, response.url == url else { throw Failure(message: "视频列表请求失败（HTTP \(response.statusCode)）") }
+                let entries = try await files.catalog(data: data, base: base)
+                _ = await localReady
+                guard catalogToken == token else { return }
+                catalogBase = base
+                catalog.replace(entries, local: library.byName)
+            } catch {
+                guard catalogToken == token else { return }
+                videoCatalogMessage = error.localizedDescription
+            }
+            _ = await imagesReady
             _ = await localReady
-            catalogBase = base
-            catalog.replace(entries, local: library.byName)
-            UserDefaults.standard.set(base.absoluteString, forKey: "server")
-        } catch { activity.message = error.localizedDescription }
+            guard catalogToken == token else { return }
+            activity.message = unavailableCatalogs(base: base).joined(separator: "\n")
+            if catalogBase == base || fileLibrary.hasCatalog(for: base) {
+                UserDefaults.standard.set(base.absoluteString, forKey: "server")
+            }
+        } catch {
+            if catalogToken == token { activity.message = error.localizedDescription }
+        }
     }
 
     private func connectedBase() throws -> URL {
-        guard let base = catalogBase, (try? server.base()) == base else {
-            throw Failure(message: "请先连接当前服务器并刷新列表")
+        let base = try FilePolicy.server(server.base())
+        guard catalogBase == base || fileLibrary.hasCatalog(for: base) else {
+            throw Failure(message: "请先连接当前服务器并刷新视频和图片列表")
         }
         return base
+    }
+
+    private func unavailableCatalogs(base: URL) -> [String] {
+        var warnings: [String] = []
+        if catalogBase != base { warnings.append("视频列表不可用：" + (videoCatalogMessage.isEmpty ? "请刷新后重试" : videoCatalogMessage)) }
+        if !fileLibrary.hasCatalog(for: base) {
+            warnings.append("图片列表不可用：" + (fileLibrary.message.isEmpty ? "请刷新后重试" : fileLibrary.message))
+        }
+        return warnings
+    }
+
+    private func shouldStopBatch(base: URL) -> Bool {
+        if activity.stopRequested || Task.isCancelled || (try? FilePolicy.server(server.base())) != base {
+            activity.stopRequested = true
+            return true
+        }
+        return false
     }
 
     private func record(_ item: LocalVideo) {
@@ -304,7 +392,13 @@ enum OperationKind {
         guard route.hasPrefix("/api/"), let url = URL(string: route, relativeTo: base)?.absoluteURL,
               url.scheme == base.scheme, url.host == base.host, url.port == base.port,
               url.user == nil, url.password == nil, url.fragment == nil else { throw Failure(message: "下载地址无效") }
-        let (temp, response) = try await URLSession.shared.download(from: url)
+        var request = URLRequest(url: url)
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        let (temp, response) = try await transport.download(for: request, expectedSize: entry.video.size, progress: { _ in })
+        guard response.url == url else {
+            try? FileManager.default.removeItem(at: temp)
+            throw Failure(message: "下载响应地址无效")
+        }
         let item = try await files.install(temp, response: response, entry: entry)
         record(item)
     }
@@ -330,9 +424,13 @@ enum OperationKind {
     func download(_ entry: CatalogEntry) async {
         guard catalog.contains(entry), begin(.download) else { return }
         defer { finish() }
+        guard let owner = fileLibrary.beginMediaBatch() else { activity.message = fileLibrary.message; return }
+        defer { fileLibrary.endMediaBatch(owner) }
         activity.current = entry.video.name
         do {
-            try await transfer(entry, base: connectedBase())
+            let base = try connectedBase()
+            guard catalogBase == base else { throw Failure(message: "请先刷新视频列表") }
+            try await transfer(entry, base: base)
             activity.message = "下载完成"
         } catch { activity.message = error.localizedDescription }
     }
@@ -340,29 +438,44 @@ enum OperationKind {
     func downloadAll() async {
         guard begin(.download) else { return }
         defer { finish() }
+        guard let owner = fileLibrary.beginMediaBatch() else { activity.message = fileLibrary.message; return }
+        defer { fileLibrary.endMediaBatch(owner) }
         do {
             let base = try connectedBase()
             guard await reconcileFiles() else { return }
-            let queue = catalog.entries.filter { $0.supported && !catalog.downloadedNames.contains($0.filename) }
-            guard !queue.isEmpty else { activity.message = "所有支持的视频均已下载"; return }
+            let imageLocalReady = await fileLibrary.scan()
+            var notices = unavailableCatalogs(base: base)
+            if !imageLocalReady { notices.append("本地图片检查失败：" + fileLibrary.message) }
+            let videos = catalogBase == base ? catalog.entries.filter { $0.supported && !catalog.downloadedNames.contains($0.filename) } : []
+            let images = imageLocalReady && fileLibrary.hasCatalog(for: base) ? fileLibrary.pendingImages : []
+            let queue = videos.map(MediaBatchItem.video) + images.map(MediaBatchItem.image)
+            guard !queue.isEmpty else {
+                activity.message = ([notices.isEmpty ? "所有支持的视频和图片均已下载" : "已获取列表中没有待下载项目，仍有列表未能读取"] + notices).joined(separator: "\n")
+                return
+            }
             activity.batchTotal = queue.count
             activity.batchProcessed = 0
             activity.batchFailed = 0
             var failures: [String] = []
-            for entry in queue {
-                if activity.stopRequested { break }
-                activity.current = entry.video.name
-                do { try await transfer(entry, base: base) }
-                catch {
+            for item in queue {
+                if shouldStopBatch(base: base) { break }
+                activity.current = item.title
+                do {
+                    switch item {
+                    case .video(let entry): try await transfer(entry, base: base)
+                    case .image(let file): try await fileLibrary.downloadImage(file, base: base, batch: owner)
+                    }
+                } catch {
+                    if shouldStopBatch(base: base) { break }
                     activity.batchFailed += 1
-                    failures.append(entry.video.name + "：" + error.localizedDescription)
+                    failures.append(item.title + "：" + error.localizedDescription)
                 }
                 activity.batchProcessed += 1
             }
             let processed = activity.batchProcessed
             let failed = activity.batchFailed
-            let status = activity.stopRequested ? "批量下载已停止" : "批量下载结束"
-            activity.message = (["\(status)：成功或已存在 \(processed - failed)，失败 \(failed)，未处理 \(queue.count - processed)"] + failures).joined(separator: "\n")
+            let status = activity.stopRequested ? "视频和图片批量下载已停止" : "视频和图片批量下载结束"
+            activity.message = (["\(status)：成功或已存在 \(processed - failed)，失败 \(failed)，未处理 \(queue.count - processed)（本轮视频 \(videos.count)，图片 \(images.count)）"] + notices + failures).joined(separator: "\n")
         } catch { activity.message = error.localizedDescription }
     }
 
@@ -391,33 +504,65 @@ enum OperationKind {
         return request
     }
 
-    func deleteDownloadedRemote(confirmedNames: Set<String>) async {
+    func deleteDownloadedRemote(confirmedNames: Set<String>, confirmedImages: [StoredFile] = [], confirmedBase: URL? = nil) async {
         guard begin(.deleteRemote) else { return }
         defer { finish() }
+        guard let owner = fileLibrary.beginMediaBatch() else { activity.message = fileLibrary.message; return }
+        defer { fileLibrary.endMediaBatch(owner) }
         do {
             let base = try connectedBase()
-            let queue = catalog.entries.filter {
+            guard let confirmedBase = confirmedBase, try FilePolicy.server(confirmedBase) == base else {
+                throw Failure(message: "服务器或确认信息已变化，请重新确认需要删除的视频和图片")
+            }
+            let token = catalogToken
+            let videos = catalog.entries.filter {
                 confirmedNames.contains($0.filename) && catalog.downloadedNames.contains($0.filename)
             }
-            var deleted = Set<String>()
+            var seenImages = Set<String>()
+            let images = confirmedImages.filter { $0.file.isImage && seenImages.insert($0.id).inserted }
+            let queue = videos.map(RemoteMediaItem.video) + images.map(RemoteMediaItem.image)
+            var deletedVideos = Set<String>()
+            var deletedImages = 0
+            var processed = 0
             var skipped = 0
             var failures: [String] = []
-            for entry in queue {
-                activity.current = entry.video.name
+            deletions: for item in queue {
+                if shouldStopBatch(base: base) { skipped += queue.count - processed; break }
+                activity.current = item.title
                 do {
-                    let request = try remoteDeleteRequest(entry.video, base: base)
-                    guard try await files.verified(entry) else { skipped += 1; continue }
-                    let (_, response) = try await URLSession.shared.data(for: request)
-                    let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                    guard (200..<300).contains(status) else { throw Failure(message: "HTTP \(status)") }
-                    deleted.insert(entry.filename)
-                } catch { failures.append(entry.video.name + "：" + error.localizedDescription) }
+                    switch item {
+                    case .video(let entry):
+                        let request = try remoteDeleteRequest(entry.video, base: base)
+                        guard try await files.verified(entry) else { skipped += 1; processed += 1; continue }
+                        guard !shouldStopBatch(base: base), catalogToken == token else {
+                            skipped += queue.count - processed
+                            break deletions
+                        }
+                        let (_, response) = try await transport.data(for: request)
+                        guard response.url == request.url, (200..<300).contains(response.statusCode) else {
+                            throw Failure(message: "删除视频失败（HTTP \(response.statusCode)）")
+                        }
+                        deletedVideos.insert(entry.filename)
+                    case .image(let record):
+                        guard record.file.size > 0, record.server == base.absoluteString,
+                              fileLibrary.hasCatalog(for: base), fileLibrary.downloadedImages.contains(record) else {
+                            skipped += 1; processed += 1; continue
+                        }
+                        try await fileLibrary.deleteRemoteImage(record, base: base, batch: owner)
+                        deletedImages += 1
+                    }
+                } catch { failures.append(item.title + "：" + error.localizedDescription) }
+                processed += 1
+                if processed >= queue.count { break }
             }
-            if !deleted.isEmpty {
-                catalog.replace(catalog.entries.filter { !deleted.contains($0.filename) }, local: library.byName)
+            if !deletedVideos.isEmpty, catalogToken == token {
+                catalog.replace(catalog.entries.filter { !deletedVideos.contains($0.filename) }, local: library.byName)
             }
-            if skipped > 0 || !failures.isEmpty { _ = await reconcileFiles() }
-            activity.message = (["远程删除成功 \(deleted.count) 个，跳过 \(skipped) 个，失败 \(failures.count) 个。本地副本保留。"] + failures).joined(separator: "\n")
+            if skipped > 0 || !failures.isEmpty {
+                _ = await reconcileFiles()
+                await fileLibrary.scan()
+            }
+            activity.message = (["远程删除成功：视频 \(deletedVideos.count) 个、图片 \(deletedImages) 个；跳过 \(skipped) 个，失败 \(failures.count) 个。本地副本保留。"] + failures).joined(separator: "\n")
         } catch { activity.message = error.localizedDescription }
     }
 

@@ -1,6 +1,11 @@
 import Foundation
 
 @main struct FileStorageChecks {
+    private struct ImageDeleteProof: Decodable {
+        let size: Int64
+        let sha256: String
+    }
+
     private static func expect(_ condition: Bool, _ message: String) throws {
         if !condition { throw FileFailure(message: message) }
     }
@@ -137,7 +142,121 @@ import Foundation
         try manager.createSymbolicLink(at: linkedFolder, withDestinationURL: folder)
         try expect((try? await FileStorage(folder: linkedFolder).scan()) == nil, "library root cannot be symbolic link")
         try await recoveryChecks(scratch: scratch, base: base, picture: picture, response: response)
+        try await remoteImageDeletionChecks(scratch: scratch, base: base)
         print("FileStorageChecks passed")
+    }
+
+    private static func remoteImageDeletionChecks(scratch: URL, base: URL) async throws {
+        let manager = FileManager.default
+        let folder = scratch.appendingPathComponent("RemoteImageFiles")
+        let storage = FileStorage(folder: folder)
+        let temp = scratch.appendingPathComponent("remote-image-transfer")
+        let image = file("猫 空格 #50%2F.PNG", kind: "image")
+        let originalBytes = Data([1, 2, 3, 4])
+        let originalHash = "9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a"
+        let changedHash = "ee10da4aefe61a37df1dee937ca3221afa3b2351f9ea34edbbb769573c6785f7"
+
+        func install(_ item: LibraryFile, data: Data) async throws -> StoredFile {
+            try data.write(to: temp)
+            let response = HTTPURLResponse(url: try FilePolicy.downloadURL(item, server: base), statusCode: 200,
+                                           httpVersion: nil, headerFields: nil)!
+            return try await storage.install(temp, response: response, file: item,
+                                             server: base, installationID: UUID())
+        }
+        func proof(_ request: URLRequest) throws -> ImageDeleteProof {
+            guard let body = request.httpBody else { throw FileFailure(message: "image deletion proof is missing") }
+            return try JSONDecoder().decode(ImageDeleteProof.self, from: body)
+        }
+
+        let original = try await install(image, data: originalBytes)
+        let localURL = try await storage.localURL(original)
+        let request = try await storage.remoteImageDeleteRequest(original, server: base)
+        let verified = try proof(request)
+        try expect(request.httpMethod == "DELETE" && request.value(forHTTPHeaderField: "Content-Type") == "application/json",
+                   "remote image deletion uses the guarded JSON endpoint")
+        try expect(request.url?.host == base.host && request.url?.port == base.port
+                   && request.url?.path == "/api/images/" + image.name,
+                   "image deletion stays on the original server and preserves the exact Unicode filename")
+        try expect(request.url?.absoluteString.contains("%252F") == true && request.url?.fragment == nil,
+                   "literal percent escapes and hash characters are encoded once")
+        try expect(verified.size == 4 && verified.sha256 == originalHash,
+                   "proof contains the known SHA256 of actual local bytes")
+        let unchangedRecords = try await storage.scan()
+        try expect(try Data(contentsOf: localURL) == originalBytes && unchangedRecords == [original],
+                   "preparing a remote delete keeps the downloaded image and index")
+
+        let canonicalRequest = try await storage.remoteImageDeleteRequest(original,
+            server: URL(string: "HTTP://EXAMPLE.TEST:8106/")!)
+        try expect(canonicalRequest.url == request.url, "equivalent canonical server accepted")
+        try expect((try? await storage.remoteImageDeleteRequest(original,
+                   server: URL(string: "http://another.test:8106/")!)) == nil,
+                   "wrong-server image deletion is rejected")
+        try expect((try? await storage.remoteImageDeleteRequest(original,
+                   server: URL(string: "https://example.test:8106/")!)) == nil,
+                   "a changed scheme is a different server")
+
+        for badHash in ["", String(repeating: "0", count: 63), String(repeating: "G", count: 64), originalHash.uppercased()] {
+            try expect((try? FilePolicy.imageDeleteRequest(image, server: base, sha256: badHash)) == nil,
+                       "invalid or noncanonical SHA256 is rejected")
+        }
+        for item in [file("ordinary.png"), file("document.pdf", kind: "image"), file("empty.png", bytes: 0, kind: "image")] {
+            let data = Data(repeating: 1, count: Int(item.size))
+            let record = try await install(item, data: data)
+            try expect((try? await storage.remoteImageDeleteRequest(record, server: base)) == nil,
+                       "only nonempty supported images qualify for remote deletion")
+        }
+
+        // A same-size external edit must change the proof. The backend rejects
+        // this hash when its current image still has the originally downloaded bytes.
+        try Data([4, 3, 2, 1]).write(to: localURL)
+        let changedProof = try proof(try await storage.remoteImageDeleteRequest(original, server: base))
+        try expect(changedProof.sha256 == changedHash && changedProof.sha256 != verified.sha256,
+                   "proof is recomputed from content, never inferred from size or the stored index")
+        try Data([1]).write(to: localURL)
+        try expect((try? await storage.remoteImageDeleteRequest(original, server: base)) == nil,
+                   "truncated local image cannot authorize deletion")
+        try Data([1, 2, 3, 4, 5]).write(to: localURL)
+        try expect((try? await storage.remoteImageDeleteRequest(original, server: base)) == nil,
+                   "larger local replacement cannot authorize deletion")
+        try manager.removeItem(at: localURL)
+        try expect((try? await storage.remoteImageDeleteRequest(original, server: base)) == nil,
+                   "missing local image cannot authorize deletion")
+
+        let outside = scratch.appendingPathComponent("outside-image.png")
+        try originalBytes.write(to: outside)
+        try manager.createSymbolicLink(at: localURL, withDestinationURL: outside)
+        try expect((try? await storage.remoteImageDeleteRequest(original, server: base)) == nil,
+                   "symbolic links cannot serve as downloaded image evidence")
+        try expect(try Data(contentsOf: outside) == originalBytes, "proof verification leaves outside files untouched")
+        try manager.removeItem(at: localURL)
+        try manager.createDirectory(at: localURL, withIntermediateDirectories: false)
+        try expect((try? await storage.remoteImageDeleteRequest(original, server: base)) == nil,
+                   "a substituted directory cannot authorize deletion")
+        try manager.removeItem(at: localURL)
+        try originalBytes.write(to: localURL)
+
+        let replacement = try await install(image, data: originalBytes)
+        try expect((try? await storage.remoteImageDeleteRequest(original, server: base)) == nil,
+                   "an old confirmation cannot authorize deletion after the local image was reinstalled")
+        _ = try await storage.remoteImageDeleteRequest(replacement, server: base)
+        let absent = StoredFile(id: replacement.id, file: replacement.file, server: replacement.server,
+                                filename: replacement.filename, installedAt: replacement.installedAt, installationID: UUID())
+        try expect((try? await storage.remoteImageDeleteRequest(absent, server: base)) == nil,
+                   "a fabricated installation snapshot is rejected")
+
+        let largeBytes = Data(repeating: 0x5a, count: 2 * 1024 * 1024 + 17)
+        let large = try await install(file("large.png", bytes: Int64(largeBytes.count), kind: "image"), data: largeBytes)
+        let largeProof = try proof(try await storage.remoteImageDeleteRequest(large, server: base))
+        try expect(largeProof.size == Int64(largeBytes.count)
+                   && largeProof.sha256 == "c8eb7ce230a6e501f7a84684fbe5108a58703a22733e7b579039c939f38f9a88",
+                   "streaming hash covers multiple chunks and the final partial chunk")
+        let relaunchProof = try proof(try await FileStorage(folder: folder).remoteImageDeleteRequest(large, server: base))
+        try expect(relaunchProof.sha256 == largeProof.sha256, "legacy stored records work after relaunch without a schema migration")
+
+        let linkedFolder = scratch.appendingPathComponent("LinkedRemoteImageFiles")
+        try manager.createSymbolicLink(at: linkedFolder, withDestinationURL: folder)
+        try expect((try? await FileStorage(folder: linkedFolder).remoteImageDeleteRequest(replacement, server: base)) == nil,
+                   "a substituted library root is rejected before hashing")
     }
 
     private static func recoveryChecks(scratch: URL, base: URL, picture: LibraryFile, response: HTTPURLResponse) async throws {

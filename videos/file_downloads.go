@@ -157,12 +157,16 @@ func fileDownload(root string) http.Handler {
 
 func withFileDownloads(next http.Handler, root string) http.Handler {
 	catalog, download := fileCatalog(root), fileDownload(root)
+	deleteImage := imageDeletion(root)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/api/files":
 			catalog.ServeHTTP(w, r)
 		case strings.HasPrefix(r.URL.Path, "/api/file-download/"):
 			download.ServeHTTP(w, r)
+		case r.URL.Path == "/api/images" || strings.HasPrefix(r.URL.Path, "/api/images/"):
+			// Handle these paths before ServeMux can clean or redirect them.
+			deleteImage.ServeHTTP(w, r)
 		default:
 			next.ServeHTTP(w, r)
 		}

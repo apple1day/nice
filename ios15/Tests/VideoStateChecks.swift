@@ -72,7 +72,8 @@ struct VideoStateChecks {
         let secondURL = folder.appendingPathComponent("b.mov")
         try Data(repeating: 0x80, count: 11).write(to: firstURL)
         try Data(repeating: 0x81, count: 22).write(to: secondURL)
-        let store = Store(files: VideoFiles(folder: folder), markSuiteName: suite)
+        let store = Store(files: VideoFiles(folder: folder), markSuiteName: suite,
+                          fileStorage: FileStorage(folder: folder.appendingPathComponent("Files")))
         await store.scan()
         let first = store.library.byName["a.mp4"]!
         let second = store.library.byName["b.mov"]!
