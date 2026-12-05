@@ -28,7 +28,7 @@ private func byteLabel(_ bytes: Int64) -> String {
                 .tabItem { Label("本地视频", systemImage: "play.rectangle") }
 
                 NavigationView {
-                    FilesPage(server: store.server)
+                    FilesPage(server: store.server, model: store.fileLibrary, gate: store.gate)
                 }
                 .navigationViewStyle(.stack)
                 .tabItem { Label("文件", systemImage: "doc") }
@@ -102,26 +102,32 @@ private func byteLabel(_ bytes: Int64) -> String {
     var body: some View {
         List {
             Section(header: Text("服务器")) {
-                ConnectionControls(store: store, server: store.server, gate: store.gate)
+                ConnectionControls(store: store, server: store.server, files: store.fileLibrary, gate: store.gate)
                 ActivityPanel(store: store, activity: store.activity)
-                CatalogActions(store: store, catalog: store.catalog, gate: store.gate)
+                CatalogActions(store: store, catalog: store.catalog, files: store.fileLibrary, gate: store.gate)
                 LocalUsage(library: store.library)
+                LocalImageUsage(files: store.fileLibrary)
                 OperationMessage(activity: store.activity)
             }
             Section(header: Text("视频")) {
                 ForEach(search.rows) { entry in
-                    RemoteRow(store: store, catalog: store.catalog, gate: store.gate, entry: entry)
+                    RemoteRow(store: store, catalog: store.catalog, files: store.fileLibrary, gate: store.gate, entry: entry)
                 }
             }
+            RemoteImagesSection(model: store.fileLibrary, server: store.server,
+                                gate: store.gate, query: search.query)
         }
+        .buttonStyle(.borderless)
         .searchable(text: $search.query)
-        .navigationTitle("服务器视频")
+        .navigationTitle("服务器视频和图片")
+        .refreshable { await store.refresh() }
     }
 }
 
 @MainActor private struct ConnectionControls: View {
     let store: Store
     @ObservedObject var server: ServerState
+    @ObservedObject var files: FileLibraryStore
     @ObservedObject var gate: GateState
 
     var body: some View {
@@ -129,8 +135,9 @@ private func byteLabel(_ bytes: Int64) -> String {
             TextField("服务器地址", text: $server.address)
                 .autocapitalization(.none).disableAutocorrection(true).keyboardType(.URL)
             Button("连接 / 刷新") { Task { await store.refresh() } }
+                .disabled(!files.canStartMediaBatch)
         }
-        .disabled(gate.busy || gate.loading)
+        .disabled(gate.busy || gate.loading || files.batchLocked)
     }
 }
 
@@ -165,39 +172,140 @@ private func byteLabel(_ bytes: Int64) -> String {
 @MainActor private struct CatalogActions: View {
     let store: Store
     @ObservedObject var catalog: CatalogState
+    @ObservedObject var files: FileLibraryStore
     @ObservedObject var gate: GateState
     @State private var confirmDownload = false
     @State private var confirmRemote = false
     @State private var remoteSelection = Set<String>()
+    @State private var remoteImages: [StoredFile] = []
+    @State private var remoteBase: URL?
+    @State private var remoteConnection: UUID?
+
+    private var unavailable: Bool { gate.busy || gate.loading || !files.canStartMediaBatch }
+    private var pendingCount: Int { catalog.pendingCount + files.pendingImageCount }
+    private var deletableImages: [StoredFile] {
+        files.remoteDeletionPlan(for: files.catalog.filter(\.isImage))?.records ?? []
+    }
+    private var downloadedCount: Int { catalog.downloadedCount + deletableImages.count }
 
     var body: some View {
-        Button("一键下载全部视频") { confirmDownload = true }
-            .disabled(gate.busy || gate.loading || catalog.pendingCount == 0)
-            .alert("下载全部视频？", isPresented: $confirmDownload) {
+        Button("一键下载全部视频和图片") { confirmDownload = true }
+            .disabled(unavailable || pendingCount == 0)
+            .alert("下载全部视频和图片？", isPresented: $confirmDownload) {
                 Button("下载") { Task { await store.downloadAll() } }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("下载当前服务器全部支持且尚未下载的视频，不受搜索筛选影响。预计新增 \(byteLabel(catalog.pendingBytes))。")
+                Text("下载当前服务器尚未下载的 \(catalog.pendingCount) 个视频和 \(files.pendingImageCount) 张图片，不受搜索筛选影响。预计新增 \(byteLabel(catalog.pendingBytes + files.pendingImageBytes))。\(files.catalogReady ? "" : "图片列表尚未获取成功，请留意刷新提示。")")
             }
 
         Button(role: .destructive) {
             remoteSelection = catalog.downloadedNames
+            remoteImages = deletableImages
+            remoteBase = try? store.server.base()
+            remoteConnection = files.connectionID
             confirmRemote = true
         } label: {
-            Text("删除已经下载的远程视频（\(catalog.downloadedCount)）")
+            Text("删除已经下载的远程视频和图片（\(downloadedCount)）")
         }
-        .disabled(gate.busy || gate.loading || catalog.downloadedCount == 0)
+        .disabled(unavailable || downloadedCount == 0)
         .confirmationDialog("删除服务器源文件？", isPresented: $confirmRemote, titleVisibility: .visible) {
-            Button("删除远程视频", role: .destructive) {
+            Button("删除远程视频和图片", role: .destructive) {
                 let confirmed = remoteSelection
-                Task { await store.deleteDownloadedRemote(confirmedNames: confirmed) }
+                let images = remoteImages
+                let base = remoteBase
+                let connection = remoteConnection
+                Task {
+                    await store.deleteDownloadedRemote(confirmedNames: confirmed,
+                                                       confirmedImages: images, confirmedBase: base,
+                                                       confirmedConnection: connection)
+                }
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("仅删除当前服务器上已有完整本地副本的 \(remoteSelection.count) 个视频。服务器文件不可恢复，本地副本保留。")
+            Text("将核验 \(remoteSelection.count) 个视频和 \(remoteImages.count) 张图片的本地副本，然后删除对应服务器源文件。本地副本保留；未下载或核验不通过的内容会跳过。服务器删除不可撤销。")
         }
 
-        Text("待下载：\(catalog.pendingCount) 个 · \(byteLabel(catalog.pendingBytes))").font(.footnote)
+        Text("待下载：视频 \(catalog.pendingCount) 个 · \(byteLabel(catalog.pendingBytes))；图片 \(files.pendingImageCount) 张 · \(byteLabel(files.pendingImageBytes))")
+            .font(.footnote)
+    }
+}
+
+@MainActor private struct LocalImageUsage: View {
+    @ObservedObject var files: FileLibraryStore
+
+    var body: some View {
+        let pictures = files.local.filter { $0.file.isImage }
+        Text("本地图片：\(pictures.count) 张 · 占用 \(byteLabel(pictures.reduce(Int64(0)) { $0 + $1.file.size }))")
+            .font(.footnote)
+    }
+}
+
+@MainActor private struct RemoteImagesSection: View {
+    @ObservedObject var model: FileLibraryStore
+    @ObservedObject var server: ServerState
+    @ObservedObject var gate: GateState
+    let query: String
+    @State private var selected: StoredFile?
+
+    private var images: [LibraryFile] {
+        guard model.catalogReady else { return [] }
+        return model.catalog.filter { $0.isImage && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) }
+    }
+
+    var body: some View {
+        Section(header: Text("图片")) {
+            if model.loading {
+                ProgressView("正在获取服务器图片")
+            } else if !model.catalogReady {
+                Text(model.message.isEmpty ? "请连接服务器获取图片列表" : model.message)
+                    .font(.footnote).foregroundColor(.secondary)
+            } else if images.isEmpty {
+                Text(query.isEmpty ? "服务器没有图片" : "没有匹配的图片")
+                    .foregroundColor(.secondary)
+            }
+            ForEach(images) { file in
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(file.name, systemImage: "photo")
+                    Text(byteLabel(file.size)).font(.caption).foregroundColor(.secondary)
+                    if model.isDownloading(file) {
+                        ProgressView(value: model.progress)
+                        HStack {
+                            Text("下载中 \(Int(model.progress * 100))%").font(.caption)
+                            Spacer()
+                            if !model.batchLocked || model.downloadingImages {
+                                Button("取消下载") { model.cancel() }
+                            }
+                        }
+                    } else if let record = model.localCopy(of: file) {
+                        Button("查看图片") { selected = record }
+                        if file.version == nil {
+                            Text("更新服务端并重新下载后，可同时清理远程图片。")
+                                .font(.caption).foregroundColor(.secondary)
+                        }
+                    } else {
+                        if let failure = model.failures[file.name] {
+                            Text(failure).font(.caption).foregroundColor(.secondary)
+                        }
+                        Button(model.failures[file.name] == nil ? "下载图片" : "重新下载") {
+                            do { model.download(file, base: try server.base()) }
+                            catch { model.show(error) }
+                        }
+                        .disabled(gate.busy || gate.loading || !model.canStartMediaBatch)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+            if model.catalogReady {
+                if !model.message.isEmpty && model.activeID == nil {
+                    Text(model.message).font(.footnote).foregroundColor(.secondary)
+                }
+                Text("图片与“文件”页共用下载记录，下载后可离线查看。")
+                    .font(.footnote).foregroundColor(.secondary)
+            }
+        }
+        .sheet(item: $selected) { record in
+            FileImageViewer(record: record, model: model, gate: gate)
+        }
     }
 }
 
@@ -225,6 +333,7 @@ private func byteLabel(_ bytes: Int64) -> String {
 @MainActor private struct RemoteRow: View {
     let store: Store
     @ObservedObject var catalog: CatalogState
+    @ObservedObject var files: FileLibraryStore
     @ObservedObject var gate: GateState
     let entry: CatalogEntry
 
@@ -238,7 +347,7 @@ private func byteLabel(_ bytes: Int64) -> String {
                 Button(downloaded ? "已下载" : entry.supported ? "下载" : "不支持") {
                     Task { await store.download(entry) }
                 }
-                .disabled(gate.busy || gate.loading || !entry.supported || downloaded)
+                .disabled(gate.busy || gate.loading || !files.canStartMediaBatch || !entry.supported || downloaded)
             }
         }
     }

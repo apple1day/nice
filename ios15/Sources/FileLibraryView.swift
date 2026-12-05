@@ -12,7 +12,8 @@ private enum LibraryFileFilter: String, CaseIterable, Identifiable {
 
 @MainActor struct FilesPage: View {
     @ObservedObject var server: ServerState
-    @StateObject private var model = FileLibraryStore()
+    @ObservedObject var model: FileLibraryStore
+    @ObservedObject var gate: GateState
     @Environment(\.scenePhase) private var scenePhase
     @State private var localOnly = false
     @State private var filter = LibraryFileFilter.all
@@ -24,7 +25,7 @@ private enum LibraryFileFilter: String, CaseIterable, Identifiable {
     private func matches(_ file: LibraryFile) -> Bool {
         filter.includes(file) && (query.isEmpty || file.name.localizedCaseInsensitiveContains(query))
     }
-    private var visibleRemote: [LibraryFile] { model.catalog.filter(matches) }
+    private var visibleRemote: [LibraryFile] { model.catalogReady ? model.catalog.filter(matches) : [] }
     private var visibleLocal: [StoredFile] { model.local.filter { matches($0.file) } }
     private var pendingImages: [LibraryFile] {
         visibleRemote.filter { $0.isImage && model.localCopy(of: $0) == nil }
@@ -62,10 +63,11 @@ private enum LibraryFileFilter: String, CaseIterable, Identifiable {
                 Section(header: Text("服务器")) {
                     TextField("服务器地址", text: $server.address)
                         .autocapitalization(.none).disableAutocorrection(true).keyboardType(.URL)
+                        .disabled(gate.busy || gate.loading || model.batchLocked)
                     Button("连接 / 刷新") { Task { await refresh() } }
-                        .disabled(model.loading || model.busy)
+                        .disabled(gate.busy || gate.loading || !model.canStartMediaBatch)
                     if model.loading { ProgressView("正在读取文件列表") }
-                    Text("与视频页共用服务器。图片可下载、查看，并删除已下载的服务器原图。")
+                    Text("与下载页共用图片列表和下载记录；普通文件可在这里单独下载。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
                 Section(header: Text("图片批量操作")) {
@@ -73,13 +75,13 @@ private enum LibraryFileFilter: String, CaseIterable, Identifiable {
                         do { model.downloadImages(pendingImages, base: try server.base()) }
                         catch { model.show(error) }
                     }
-                    .disabled(model.busy || model.loading || pendingImages.isEmpty)
+                    .disabled(gate.busy || gate.loading || !model.canStartMediaBatch || pendingImages.isEmpty)
                     Button(role: .destructive) {
                         remoteDeletion = model.remoteDeletionPlan(for: visibleRemote)
                     } label: {
                         Text("删除远程已下载图片（\(remoteDeleteCount)）")
                     }
-                    .disabled(model.busy || model.loading || remoteDeleteCount == 0)
+                    .disabled(gate.busy || gate.loading || !model.canStartMediaBatch || remoteDeleteCount == 0)
                     Text("批量操作只处理当前筛选和搜索结果中的图片。远程删除会核对本地完整副本，删除后手机图片保留。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
@@ -96,17 +98,15 @@ private enum LibraryFileFilter: String, CaseIterable, Identifiable {
         .buttonStyle(.borderless)
         .task {
             await model.scan()
-            await refresh()
         }
         .refreshable {
             if localOnly { await model.scan() } else { await refresh() }
         }
-        .onChange(of: server.address) { _ in model.serverChanged() }
         .onChange(of: scenePhase) { phase in
             if phase == .active { Task { await model.scan() } }
         }
         .sheet(item: $selectedImage) { record in
-            FileImageViewer(record: record, model: model)
+            FileImageViewer(record: record, model: model, gate: gate)
         }
         .alert("删除本地文件？", isPresented: Binding(
             get: { deletion != nil }, set: { if !$0 { deletion = nil } }
@@ -129,6 +129,7 @@ private enum LibraryFileFilter: String, CaseIterable, Identifiable {
     }
 
     private func refresh() async {
+        guard !gate.busy, !gate.loading, !model.batchLocked else { return }
         do { await model.refresh(base: try server.base()) }
         catch { model.show(error) }
     }
@@ -144,7 +145,9 @@ private enum LibraryFileFilter: String, CaseIterable, Identifiable {
                 HStack {
                     Text("下载中 \(Int(model.progress * 100))%").font(.caption)
                     Spacer()
-                    Button("取消下载") { model.cancel() }
+                    if !model.batchLocked || model.downloadingImages {
+                        Button("取消下载") { model.cancel() }
+                    }
                 }
             } else if let saved = saved {
                 HStack {
@@ -154,13 +157,13 @@ private enum LibraryFileFilter: String, CaseIterable, Identifiable {
                     Button(role: .destructive) { deletion = saved } label: {
                         Label("删除本地", systemImage: "trash")
                     }
-                    .disabled(model.busy)
+                    .disabled(gate.busy || model.busy)
                 }
                 if file.isImage, file.version != nil {
                     Button(role: .destructive) {
                         remoteDeletion = model.remoteDeletionPlan(for: [file])
                     } label: { Label("删除远程图片", systemImage: "externaldrive.badge.minus") }
-                    .disabled(model.busy || model.loading)
+                    .disabled(gate.busy || gate.loading || !model.canStartMediaBatch)
                 }
             } else {
                 if let failure = model.failures[file.name] {
@@ -170,7 +173,7 @@ private enum LibraryFileFilter: String, CaseIterable, Identifiable {
                     do { model.download(file, base: try server.base()) }
                     catch { model.show(error) }
                 }
-                .disabled(model.busy || model.loading)
+                .disabled(gate.busy || gate.loading || !model.canStartMediaBatch)
             }
             if file.isImage, file.version == nil {
                 Text("更新服务端并重新下载图片后，可删除远程原图。")
@@ -192,7 +195,7 @@ private enum LibraryFileFilter: String, CaseIterable, Identifiable {
                 Button(role: .destructive) { deletion = record } label: {
                     Label("删除本地", systemImage: "trash")
                 }
-                .disabled(model.busy)
+                .disabled(gate.busy || model.busy)
             }
         }
         .padding(.vertical, 4)
@@ -227,9 +230,10 @@ private enum FileImageDecoder {
     }
 }
 
-@MainActor private struct FileImageViewer: View {
+@MainActor struct FileImageViewer: View {
     let record: StoredFile
     @ObservedObject var model: FileLibraryStore
+    @ObservedObject var gate: GateState
     @Environment(\.dismiss) private var dismiss
     @State private var image: UIImage?
     @State private var error = ""
@@ -259,7 +263,7 @@ private enum FileImageDecoder {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button(role: .destructive) { confirmingDeletion = true } label: {
                         Label("删除", systemImage: "trash")
-                    }.disabled(model.busy)
+                    }.disabled(gate.busy || model.busy)
                 }
             }
             .alert("删除本地图片？", isPresented: $confirmingDeletion) {

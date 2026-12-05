@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'ios15/**'
+      - 'videos/file_downloads*.go'
       - 'ios/Branding/nice-logo.webp'
       - 'ios/tools/render_app_icon.swift'
       - 'refresh.sh'
@@ -14,6 +15,7 @@ on:
     branches: [main]
     paths:
       - 'ios15/**'
+      - 'videos/file_downloads*.go'
       - 'ios/Branding/nice-logo.webp'
       - 'ios/tools/render_app_icon.swift'
       - 'refresh.sh'
@@ -43,8 +45,13 @@ jobs:
       - name: Check download index, storage totals and saved marks
         if: ${{ !cancelled() }}
         run: |
-          xcrun swiftc -target "$(uname -m)-apple-macosx13.0" -parse-as-library Sources/VideoFiles.swift Sources/VideoStore.swift Tests/VideoStateChecks.swift -o "$RUNNER_TEMP/video-state-checks"
+          xcrun swiftc -target "$(uname -m)-apple-macosx13.0" -parse-as-library Sources/VideoFiles.swift Sources/FileStorage.swift Sources/FileLibraryStore.swift Sources/VideoStore.swift Tests/VideoStateChecks.swift -o "$RUNNER_TEMP/video-state-checks"
           "$RUNNER_TEMP/video-state-checks"
+      - name: Check combined video/image downloads and verified remote cleanup
+        if: ${{ !cancelled() }}
+        run: |
+          xcrun swiftc -target "$(uname -m)-apple-macosx13.0" -parse-as-library Sources/VideoFiles.swift Sources/FileStorage.swift Sources/FileLibraryStore.swift Sources/VideoStore.swift Tests/MediaBatchChecks.swift -o "$RUNNER_TEMP/media-batch-checks"
+          "$RUNNER_TEMP/media-batch-checks"
       - name: Check image and file download, persistence and deletion policies
         if: ${{ !cancelled() }}
         run: bash check-files.sh
