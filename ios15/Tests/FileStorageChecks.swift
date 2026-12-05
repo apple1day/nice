@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 @main struct FileStorageChecks {
@@ -5,11 +6,11 @@ import Foundation
         if !condition { throw FileFailure(message: message) }
     }
 
-    private static func file(_ name: String, bytes: Int64 = 4, kind: String = "file") -> LibraryFile {
+    private static func file(_ name: String, bytes: Int64 = 4, kind: String = "file", version: String? = nil) -> LibraryFile {
         var route = URLComponents()
         route.path = "/api/file-download/" + name
         return LibraryFile(name: name, size: bytes, contentType: kind == "image" ? "image/png" : "application/octet-stream",
-                           downloadUrl: route.percentEncodedPath, kind: kind)
+                           downloadUrl: route.percentEncodedPath, kind: kind, version: version)
     }
 
     static func main() async throws {
@@ -137,7 +138,133 @@ import Foundation
         try manager.createSymbolicLink(at: linkedFolder, withDestinationURL: folder)
         try expect((try? await FileStorage(folder: linkedFolder).scan()) == nil, "library root cannot be symbolic link")
         try await recoveryChecks(scratch: scratch, base: base, picture: picture, response: response)
+        try await imageVersionChecks(scratch: scratch, base: base)
         print("FileStorageChecks passed")
+    }
+
+    private static func imageVersionChecks(scratch: URL, base: URL) async throws {
+        // Cross a hashing chunk boundary to exercise streaming, without a huge fixture.
+        let bytes = Data(repeating: 37, count: 1024 * 1024 + 11)
+        let version = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let picture = file("新版猫 #50%.PNG", bytes: Int64(bytes.count), kind: "image", version: version)
+        let legacy = file(picture.name, bytes: picture.size, kind: "image")
+        let storage = FileStorage(folder: scratch.appendingPathComponent("VersionedFiles"))
+        let temporary = scratch.appendingPathComponent("versioned-transfer")
+        let request = try FilePolicy.downloadRequest(picture, server: base)
+        try expect(request.value(forHTTPHeaderField: "If-Match") == "\"" + version + "\"", "download is pinned to catalog version")
+        try expect(try FilePolicy.downloadRequest(legacy, server: base).value(forHTTPHeaderField: "If-Match") == nil,
+                   "old server downloads remain supported")
+        try expect(try FilePolicy.identity(picture, server: base) != FilePolicy.identity(legacy, server: base),
+                   "legacy file cannot impersonate a versioned download")
+        let changedVersion = file(picture.name, bytes: picture.size, kind: "image", version: String(repeating: "b", count: 64))
+        try expect(try FilePolicy.identity(picture, server: base) != FilePolicy.identity(changedVersion, server: base),
+                   "same-name and same-size replacement has an independent identity")
+        for invalid in ["", "*", "\"" + version + "\"", version.uppercased(), String(repeating: "x", count: 64)] {
+            try expect((try? FilePolicy.downloadURL(file("bad.png", kind: "image", version: invalid), server: base)) == nil,
+                       "malformed version rejected")
+        }
+        let validResponse = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                            headerFields: ["ETag": "\"" + version + "\""])!
+        for headers in [[:], ["ETag": version], ["ETag": "W/\"" + version + "\""], ["ETag": "\"changed\""]] {
+            try bytes.write(to: temporary)
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: headers)!
+            try expect((try? await storage.install(temporary, response: response, file: picture, server: base, installationID: UUID())) == nil,
+                       "download requires matching strong ETag")
+        }
+        try Data(repeating: 44, count: bytes.count).write(to: temporary)
+        try expect((try? await storage.install(temporary, response: validResponse, file: picture, server: base, installationID: UUID())) == nil,
+                   "same-size wrong bytes rejected even with matching ETag")
+        try bytes.write(to: temporary)
+        let installed = try await storage.install(temporary, response: validResponse, file: picture, server: base, installationID: UUID())
+        try await storage.verifyRemoteCopy(installed)
+        let localURL = try await storage.localURL(installed)
+        try Data(repeating: 44, count: bytes.count).write(to: localURL)
+        let modifiedVerification: Void? = try? await storage.verifyRemoteCopy(installed)
+        try expect(modifiedVerification == nil, "same-size local edits block remote deletion")
+        try bytes.write(to: localURL)
+        try await storage.verifyRemoteCopy(installed)
+        let deleteRequest = try FilePolicy.remoteDeleteRequest(installed)
+        try expect(deleteRequest.httpMethod == "DELETE" && deleteRequest.url?.path == "/api/files/" + picture.name,
+                   "remote deletion uses dedicated escaped file route")
+        try expect(deleteRequest.value(forHTTPHeaderField: "If-Match") == "\"" + version + "\"",
+                   "delete cannot affect a changed server version")
+        let oldRecord = StoredFile(id: try FilePolicy.identity(legacy, server: base), file: legacy,
+                                   server: base.absoluteString, filename: try FilePolicy.filename(legacy, server: base),
+                                   installedAt: Date(), installationID: UUID())
+        try expect((try? FilePolicy.remoteDeleteRequest(oldRecord)) == nil, "unversioned old downloads cannot authorize deletion")
+        let document = file("notes.txt", version: version)
+        let documentRecord = StoredFile(id: try FilePolicy.identity(document, server: base), file: document,
+                                        server: base.absoluteString, filename: try FilePolicy.filename(document, server: base),
+                                        installedAt: Date(), installationID: UUID())
+        try expect((try? FilePolicy.remoteDeleteRequest(documentRecord)) == nil, "ordinary files never enter image cleanup")
+        let success = HTTPURLResponse(url: deleteRequest.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        let successData = try JSONEncoder().encode(["deleted": picture.name])
+        try FilePolicy.validateRemoteDeletion(data: successData, response: success, request: deleteRequest, name: picture.name)
+        for payload in [Data("<html>old server</html>".utf8), try JSONEncoder().encode(["deleted": "another.png"])] {
+            let accepted: Void? = try? FilePolicy.validateRemoteDeletion(data: payload, response: success,
+                                                                        request: deleteRequest, name: picture.name)
+            try expect(accepted == nil, "HTTP 200 alone is not proof that the server deleted the requested image")
+        }
+        for code in [204, 301, 404, 405, 412, 428, 500] {
+            let response = HTTPURLResponse(url: deleteRequest.url!, statusCode: code, httpVersion: nil, headerFields: nil)!
+            let accepted: Void? = try? FilePolicy.validateRemoteDeletion(data: successData, response: response,
+                                                                        request: deleteRequest, name: picture.name)
+            try expect(accepted == nil, "HTTP \(code) must not be counted as a successful remote deletion")
+        }
+        let redirected = HTTPURLResponse(url: URL(string: "https://other.test/api/files/anything")!, statusCode: 200,
+                                         httpVersion: nil, headerFields: nil)!
+        let acceptedRedirect: Void? = try? FilePolicy.validateRemoteDeletion(data: successData, response: redirected,
+                                                                           request: deleteRequest, name: picture.name)
+        try expect(acceptedRedirect == nil, "redirected deletion response rejected")
+        try await remoteDeletionChecks(first: installed, base: base)
+    }
+
+    @MainActor private static func remoteDeletionChecks(first: StoredFile, base: URL) async throws {
+        let secondFile = file("second.png", bytes: first.file.size, kind: "image", version: first.file.version)
+        let second = StoredFile(id: try FilePolicy.identity(secondFile, server: base), file: secondFile,
+                                server: base.absoluteString, filename: try FilePolicy.filename(secondFile, server: base),
+                                installedAt: Date(), installationID: UUID())
+        let connection = UUID()
+        let plan = RemoteImageDeletionPlan(server: base.absoluteString, connection: connection, records: [first, second])
+        var connected = true
+        var current = [first.id: first, second.id: second]
+        var requested: [String] = []
+        let switchedDuringVerify = await RemoteImageDeletion.run(plan, connectionIsCurrent: { connected },
+            currentRecord: { current[$0.id] }, verifyLocal: { _ in connected = false },
+            deleteRemote: { requested.append($0.id) }, didDelete: { _ in })
+        try expect(requested.isEmpty && switchedDuringVerify.skipped == 2,
+                   "server changes during verification prevent even the first DELETE")
+        connected = true
+        let switchedAfterFirst = await RemoteImageDeletion.run(plan, connectionIsCurrent: { connected },
+            currentRecord: { current[$0.id] }, verifyLocal: { _ in },
+            deleteRemote: { requested.append($0.id); connected = false }, didDelete: { _ in })
+        try expect(requested == [first.id] && switchedAfterFirst.deleted == 1 && switchedAfterFirst.skipped == 1,
+                   "switching servers stops the remainder of the confirmed batch")
+        connected = true
+        requested = []
+        let replaced = StoredFile(id: first.id, file: first.file, server: first.server, filename: first.filename,
+                                  installedAt: first.installedAt, installationID: UUID())
+        current[first.id] = replaced
+        let stale = await RemoteImageDeletion.run(plan, connectionIsCurrent: { connected },
+            currentRecord: { current[$0.id] }, verifyLocal: { _ in },
+            deleteRemote: { requested.append($0.id) }, didDelete: { _ in })
+        try expect(requested == [second.id] && stale.skipped == 1 && stale.deleted == 1,
+                   "a stale dialog cannot authorize deletion using a new local installation")
+        requested = []
+        current[first.id] = first
+        let failed = await RemoteImageDeletion.run(plan, connectionIsCurrent: { connected },
+            currentRecord: { current[$0.id] }, verifyLocal: { record in
+                if record.id == first.id { throw FileFailure(message: "local copy missing") }
+            }, deleteRemote: { requested.append($0.id) }, didDelete: { _ in })
+        try expect(requested == [second.id] && failed.deleted == 1 && failed.failures.count == 1,
+                   "missing or changed local copy is reported and never sent for deletion")
+        requested = []
+        let duplicates = RemoteImageDeletionPlan(server: base.absoluteString, connection: connection, records: [first, first])
+        let deduplicated = await RemoteImageDeletion.run(duplicates, connectionIsCurrent: { true },
+            currentRecord: { current[$0.id] }, verifyLocal: { _ in },
+            deleteRemote: { requested.append($0.id) }, didDelete: { _ in })
+        try expect(requested == [first.id] && deduplicated.deleted == 1 && deduplicated.skipped == 1,
+                   "the same confirmed local record can be deleted remotely at most once")
     }
 
     private static func recoveryChecks(scratch: URL, base: URL, picture: LibraryFile, response: HTTPURLResponse) async throws {

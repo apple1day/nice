@@ -2,13 +2,34 @@ import ImageIO
 import SwiftUI
 import UIKit
 
+private enum LibraryFileFilter: String, CaseIterable, Identifiable {
+    case all = "全部", images = "图片", other = "其他文件"
+    var id: String { rawValue }
+    func includes(_ file: LibraryFile) -> Bool {
+        self == .all || (self == .images ? file.isImage : !file.isImage)
+    }
+}
+
 @MainActor struct FilesPage: View {
     @ObservedObject var server: ServerState
     @StateObject private var model = FileLibraryStore()
     @Environment(\.scenePhase) private var scenePhase
     @State private var localOnly = false
+    @State private var filter = LibraryFileFilter.all
+    @State private var query = ""
     @State private var selectedImage: StoredFile?
     @State private var deletion: StoredFile?
+    @State private var remoteDeletion: RemoteImageDeletionPlan?
+
+    private func matches(_ file: LibraryFile) -> Bool {
+        filter.includes(file) && (query.isEmpty || file.name.localizedCaseInsensitiveContains(query))
+    }
+    private var visibleRemote: [LibraryFile] { model.catalog.filter(matches) }
+    private var visibleLocal: [StoredFile] { model.local.filter { matches($0.file) } }
+    private var pendingImages: [LibraryFile] {
+        visibleRemote.filter { $0.isImage && model.localCopy(of: $0) == nil }
+    }
+    private var remoteDeleteCount: Int { model.remoteDeletionPlan(for: visibleRemote)?.records.count ?? 0 }
 
     var body: some View {
         List {
@@ -18,32 +39,60 @@ import UIKit
                     Text("本地").tag(true)
                 }
                 .pickerStyle(.segmented)
+                Picker("文件类型", selection: $filter) {
+                    ForEach(LibraryFileFilter.allCases) { item in Text(item.rawValue).tag(item) }
+                }
+                .pickerStyle(.segmented)
                 if !model.message.isEmpty { Text(model.message).font(.footnote) }
+                if !model.remoteNotice.isEmpty { Text(model.remoteNotice).font(.footnote) }
+                if model.downloadingImages {
+                    ProgressView(value: Double(model.batchProcessed), total: Double(model.batchTotal))
+                    Text("图片已处理 \(model.batchProcessed)/\(model.batchTotal)，失败 \(model.batchFailed) 张")
+                        .font(.footnote)
+                    Button("停止后续图片下载") { model.stopQueuedImages() }
+                }
+                if model.deletingRemote { ProgressView("正在删除远程图片") }
             }
             if localOnly {
-                Section(header: Text("本地文件（\(model.local.count)）")) {
-                    if model.local.isEmpty { Text("下载的图片和其他文件会显示在这里").foregroundColor(.secondary) }
-                    ForEach(model.local) { record in localRow(record) }
+                Section(header: Text("本地文件（\(visibleLocal.count)）")) {
+                    if visibleLocal.isEmpty { Text("暂无符合筛选的本地文件").foregroundColor(.secondary) }
+                    ForEach(visibleLocal) { record in localRow(record) }
                 }
             } else {
                 Section(header: Text("服务器")) {
                     TextField("服务器地址", text: $server.address)
                         .autocapitalization(.none).disableAutocorrection(true).keyboardType(.URL)
                     Button("连接 / 刷新") { Task { await refresh() } }
-                        .disabled(model.loading)
+                        .disabled(model.loading || model.busy)
                     if model.loading { ProgressView("正在读取文件列表") }
-                    Text("与视频页使用相同服务器。图片下载后可查看，其他文件只保存和删除。")
+                    Text("与视频页共用服务器。图片可下载、查看，并删除已下载的服务器原图。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
-                Section(header: Text("图片与其他文件")) {
-                    if model.catalog.isEmpty && !model.loading {
-                        Text("没有可下载的文件").foregroundColor(.secondary)
+                Section(header: Text("图片批量操作")) {
+                    Button("一键下载图片（\(pendingImages.count)）") {
+                        do { model.downloadImages(pendingImages, base: try server.base()) }
+                        catch { model.show(error) }
                     }
-                    ForEach(model.catalog) { file in remoteRow(file) }
+                    .disabled(model.busy || model.loading || pendingImages.isEmpty)
+                    Button(role: .destructive) {
+                        remoteDeletion = model.remoteDeletionPlan(for: visibleRemote)
+                    } label: {
+                        Text("删除远程已下载图片（\(remoteDeleteCount)）")
+                    }
+                    .disabled(model.busy || model.loading || remoteDeleteCount == 0)
+                    Text("批量操作只处理当前筛选和搜索结果中的图片。远程删除会核对本地完整副本，删除后手机图片保留。")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+                Section(header: Text("图片与其他文件（\(visibleRemote.count)）")) {
+                    if visibleRemote.isEmpty && !model.loading {
+                        Text("没有符合筛选的文件").foregroundColor(.secondary)
+                    }
+                    ForEach(visibleRemote) { file in remoteRow(file) }
                 }
             }
         }
-        .navigationTitle("文件")
+        .navigationTitle("图片与文件")
+        .searchable(text: $query, prompt: "搜索文件名")
         .buttonStyle(.borderless)
         .task {
             await model.scan()
@@ -62,10 +111,20 @@ import UIKit
         .alert("删除本地文件？", isPresented: Binding(
             get: { deletion != nil }, set: { if !$0 { deletion = nil } }
         ), presenting: deletion) { record in
-            Button("删除", role: .destructive) { Task { _ = await model.remove(record) } }
+            Button("删除本地文件", role: .destructive) { Task { _ = await model.remove(record) } }
             Button("取消", role: .cancel) {}
         } message: { record in
             Text("删除本机的“\(record.file.name)”，服务器原文件保留。")
+        }
+        .confirmationDialog("删除服务器原图？", isPresented: Binding(
+            get: { remoteDeletion != nil }, set: { if !$0 { remoteDeletion = nil } }
+        ), titleVisibility: .visible, presenting: remoteDeletion) { plan in
+            Button("删除 \(plan.records.count) 张远程图片", role: .destructive) {
+                Task { await model.deleteRemote(plan) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { plan in
+            Text("服务器：\(plan.server)\n仅删除本次确认的 \(plan.records.count) 张图片。服务器原图将被移除，本地副本保留。")
         }
     }
 
@@ -93,9 +152,15 @@ import UIKit
                     else { Text("已下载").font(.caption).foregroundColor(.secondary) }
                     Spacer()
                     Button(role: .destructive) { deletion = saved } label: {
-                        Label("删除", systemImage: "trash")
+                        Label("删除本地", systemImage: "trash")
                     }
-                    .disabled(model.deletingIDs.contains(saved.id))
+                    .disabled(model.busy)
+                }
+                if file.isImage, file.version != nil {
+                    Button(role: .destructive) {
+                        remoteDeletion = model.remoteDeletionPlan(for: [file])
+                    } label: { Label("删除远程图片", systemImage: "externaldrive.badge.minus") }
+                    .disabled(model.busy || model.loading)
                 }
             } else {
                 if let failure = model.failures[file.name] {
@@ -105,7 +170,11 @@ import UIKit
                     do { model.download(file, base: try server.base()) }
                     catch { model.show(error) }
                 }
-                .disabled(model.activeID != nil || model.loading)
+                .disabled(model.busy || model.loading)
+            }
+            if file.isImage, file.version == nil {
+                Text("更新服务端并重新下载图片后，可删除远程原图。")
+                    .font(.caption).foregroundColor(.secondary)
             }
         }
         .padding(.vertical, 4)
@@ -121,9 +190,9 @@ import UIKit
                 else { Text("文件已保存，不提供预览").font(.caption).foregroundColor(.secondary) }
                 Spacer()
                 Button(role: .destructive) { deletion = record } label: {
-                    Label("删除", systemImage: "trash")
+                    Label("删除本地", systemImage: "trash")
                 }
-                .disabled(model.deletingIDs.contains(record.id))
+                .disabled(model.busy)
             }
         }
         .padding(.vertical, 4)
@@ -190,7 +259,7 @@ private enum FileImageDecoder {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button(role: .destructive) { confirmingDeletion = true } label: {
                         Label("删除", systemImage: "trash")
-                    }.disabled(model.deletingIDs.contains(record.id))
+                    }.disabled(model.busy)
                 }
             }
             .alert("删除本地图片？", isPresented: $confirmingDeletion) {

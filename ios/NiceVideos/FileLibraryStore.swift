@@ -8,19 +8,36 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
     static let shared = FileLibraryStore()
     @Published private(set) var server = ""
     @Published private(set) var catalog: [LibraryFile] = []
-    @Published private(set) var records: [LibraryFileRecord] = []
+    @Published private(set) var records: [LibraryFileRecord] = [] {
+        didSet { recordsByID = Dictionary(uniqueKeysWithValues: records.map { ($0.id, $0) }) }
+    }
     @Published private(set) var progress: [String: Double] = [:]
     @Published private(set) var loading = false
     @Published private(set) var catalogMessage: String?
     @Published private(set) var storageMessage: String?
+    @Published private(set) var imageBatchRunning = false
+    @Published private(set) var queuedImageCount = 0
+    @Published private(set) var deletingRemote = false
+    @Published private(set) var remoteDeletionMessage: String?
     @Published var errorMessage: String?
     @Published var notice: String?
     private var disk: FileLibraryStorage?
+    private var recordsByID: [String: LibraryFileRecord] = [:]
     private let defaults: UserDefaults
     private let configuration: URLSessionConfiguration?
     private var active: [String: URLSessionDownloadTask] = [:]
     private var refreshTask: Task<Void, Never>?
     private var refreshID = UUID()
+    private var serverGeneration = UUID()
+    private var remoteDeletionCancelled = false
+    private var imageQueue: ArraySlice<LibraryFile> = []
+    private var imageQueueSource: URL?
+    private var imageQueueGeneration = UUID()
+    private var imageBatchIDs = Set<String>()
+    private var imageBatchTotal = 0
+    private var imageBatchCompleted = 0
+    private var imageBatchSkipped = 0
+    private var imageBatchFailures: [String] = []
     private var lastProgress: [String: Date] = [:]
     private lazy var session: URLSession = {
         let configuration = self.configuration ?? URLSessionConfiguration.default
@@ -41,6 +58,7 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
             let loaded = try storage.loadRecords()
             disk = storage
             records = loaded
+            recordsByID = Dictionary(uniqueKeysWithValues: loaded.map { ($0.id, $0) })
             reconcileFiles(recoverInterrupted: true)
         } catch {
             storageMessage = "本地文件索引读取失败，已有文件已保留：\(error.localizedDescription)"
@@ -49,6 +67,11 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
 
     func invalidate() {
         refreshTask?.cancel()
+        remoteDeletionCancelled = true
+        imageQueue.removeAll()
+        queuedImageCount = 0
+        imageBatchIDs.removeAll()
+        imageBatchRunning = false
         active.removeAll()
         session.invalidateAndCancel()
     }
@@ -56,6 +79,9 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
     func selectServer(_ address: String) {
         let normalized = (try? ServerAddress.normalize(address).absoluteString) ?? ""
         guard normalized != server else { return }
+        stopImageQueue()
+        remoteDeletionCancelled = true
+        serverGeneration = UUID()
         refreshTask?.cancel()
         refreshID = UUID()
         server = normalized
@@ -66,6 +92,7 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
     }
 
     func refresh() {
+        guard !deletingRemote else { return }
         refreshTask?.cancel()
         let generation = UUID()
         refreshID = generation
@@ -86,7 +113,8 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
                 var request = URLRequest(url: try ServerAddress.endpoint("/api/files", on: base))
                 request.timeoutInterval = 20
                 request.cachePolicy = .reloadIgnoringLocalCacheData
-                let (data, response) = try await URLSession.shared.data(for: request)
+                request.allowsCellularAccess = self.defaults.bool(forKey: "allowCellular")
+                let (data, response) = try await self.session.data(for: request)
                 try Task.checkCancellation()
                 guard let http = response as? HTTPURLResponse else { throw ClientError("服务器返回了无效响应。") }
                 if http.statusCode == 404 {
@@ -108,27 +136,30 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
     func record(for file: LibraryFile) -> LibraryFileRecord? {
         guard let source = try? ServerAddress.normalize(server) else { return nil }
         let id = file.storageID(server: source)
-        return records.first { $0.id == id }
+        return recordsByID[id]
     }
 
     func download(_ file: LibraryFile) {
+        guard !imageBatchRunning else { errorMessage = "图片正在批量下载，请等待完成或停止排队后重试。"; return }
         do { try start(file, from: ServerAddress.normalize(server)) }
         catch { errorMessage = error.localizedDescription }
     }
 
     func retry(_ record: LibraryFileRecord) {
+        guard !imageBatchRunning else { errorMessage = "图片正在批量下载，请等待完成或停止排队后重试。"; return }
         do { try start(record.file, from: ServerAddress.normalize(record.server)) }
         catch { errorMessage = error.localizedDescription }
     }
 
-    private func start(_ file: LibraryFile, from source: URL) throws {
+    @discardableResult private func start(_ file: LibraryFile, from source: URL) throws -> Bool {
+        guard !deletingRemote else { throw ClientError("正在核验并删除远程图片，请稍后再下载。") }
         guard let disk = disk else { throw ClientError(storageMessage ?? "本地文件存储不可用。") }
         let url = try FileLibraryPolicy.downloadURL(for: file, server: source)
         var record = LibraryFileRecord(file: file, server: source)
-        guard active[record.id] == nil else { return }
+        guard active[record.id] == nil else { return false }
         try disk.prepareForDownload()
-        if let existing = records.first(where: { $0.id == record.id }) {
-            if existing.state == .complete, try disk.verifiedURL(for: existing) != nil { return }
+        if let existing = recordsByID[record.id] {
+            if existing.state == .complete, try disk.verifiedURL(for: existing) != nil { return false }
             // Prevent a changed file in the shared Documents folder from being overwritten.
             if try LocalRemovalTransaction.itemType(at: disk.payloadURL(for: existing)) != nil {
                 throw ClientError("本地已有该文件，请先删除本地文件后再下载。")
@@ -144,12 +175,131 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
         request.allowsCellularAccess = defaults.bool(forKey: "allowCellular")
         // Validate the saved byte count against the catalog without transparent compression.
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if let version = file.version { request.setValue("\"" + version + "\"", forHTTPHeaderField: "If-Match") }
         let task = session.downloadTask(with: request)
         task.taskDescription = record.taskToken
         active[record.id] = task
         progress[record.id] = 0
         notice = nil
         task.resume()
+        return true
+    }
+
+    var hasActiveTransfers: Bool { !active.isEmpty }
+
+    func downloadImages(_ files: [LibraryFile]) {
+        guard !deletingRemote, !imageBatchRunning else { return }
+        do {
+            let source = try ServerAddress.normalize(server)
+            let available = Set(catalog)
+            var seen = Set<String>()
+            imageQueue = ArraySlice(files.filter { $0.isImage && available.contains($0) && seen.insert($0.storageID(server: source)).inserted })
+            guard !imageQueue.isEmpty else { notice = "当前列表没有可下载的图片。"; return }
+            imageQueueSource = source
+            imageQueueGeneration = serverGeneration
+            imageBatchIDs.removeAll()
+            imageBatchTotal = imageQueue.count
+            imageBatchCompleted = 0
+            imageBatchSkipped = 0
+            imageBatchFailures = []
+            queuedImageCount = imageQueue.count
+            imageBatchRunning = true
+            fillImageQueue()
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func stopImageQueue() {
+        guard imageBatchRunning else { return }
+        imageBatchSkipped += imageQueue.count
+        imageQueue.removeAll()
+        queuedImageCount = 0
+        finishImageBatchIfNeeded()
+    }
+
+    private func fillImageQueue() {
+        guard imageBatchRunning, !deletingRemote else { return }
+        guard let source = imageQueueSource, source.absoluteString == server, imageQueueGeneration == serverGeneration else {
+            stopImageQueue()
+            return
+        }
+        // Bound the number of URLSession tasks as well as network connections.
+        while active.count < 2, !imageQueue.isEmpty {
+            let file = imageQueue.removeFirst()
+            queuedImageCount = imageQueue.count
+            do {
+                if try start(file, from: source) { imageBatchIDs.insert(file.storageID(server: source)) }
+                else { imageBatchSkipped += 1 }
+            } catch { imageBatchFailures.append("\(file.name)：\(error.localizedDescription)") }
+        }
+        finishImageBatchIfNeeded()
+    }
+
+    private func finishQueuedImage(_ record: LibraryFileRecord, failure: String? = nil) {
+        if imageBatchIDs.remove(record.id) != nil {
+            if let failure = failure { imageBatchFailures.append("\(record.file.name)：\(failure)") }
+            else { imageBatchCompleted += 1 }
+        }
+        fillImageQueue()
+        finishImageBatchIfNeeded()
+    }
+
+    private func finishImageBatchIfNeeded() {
+        guard imageBatchRunning, imageQueue.isEmpty, imageBatchIDs.isEmpty else { return }
+        imageBatchRunning = false
+        imageQueueSource = nil
+        notice = (["图片批量下载完成：新增 \(imageBatchCompleted) 张，跳过或停止 \(imageBatchSkipped) 张，失败 \(imageBatchFailures.count) 张（共 \(imageBatchTotal) 张）。"] + imageBatchFailures).joined(separator: "\n")
+    }
+
+    func remoteDeletionPlan(for files: [LibraryFile]) -> FileRemoteDeletionPlan {
+        FileRemoteDeletionPlan(server: server, generation: serverGeneration, files: files, records: records)
+    }
+
+    func stopRemoteDeletion() {
+        remoteDeletionCancelled = true
+        remoteDeletionMessage = "正在停止后续删除，已发出的请求将完成。"
+    }
+
+    @MainActor func deleteDownloadedRemoteImages(_ plan: FileRemoteDeletionPlan) async {
+        guard !deletingRemote else { return }
+        guard !hasActiveTransfers, !imageBatchRunning else {
+            errorMessage = "请等待文件下载完成，再清理远程已下载图片。"
+            return
+        }
+        guard let disk = disk, !plan.records.isEmpty else { notice = "当前列表没有可核验的已下载图片。"; return }
+        deletingRemote = true
+        remoteDeletionCancelled = false
+        remoteDeletionMessage = "正在核验本地图片…"
+        refreshTask?.cancel()
+        refreshID = UUID()
+        loading = false
+        defer {
+            deletingRemote = false
+            remoteDeletionMessage = nil
+            if !server.isEmpty { refresh() }
+        }
+        var checked = 0
+        let result = await FileRemoteDeletion.run(plan,
+            currentServer: { self.server }, currentGeneration: { self.serverGeneration },
+            currentRecord: { snapshot in self.recordsByID[snapshot.id] },
+            shouldContinue: { !self.remoteDeletionCancelled },
+            verifyLocalFile: { record in
+                checked += 1
+                self.remoteDeletionMessage = "正在核验 \(checked)/\(plan.records.count)：\(record.file.name)"
+                let worker = Task.detached(priority: .userInitiated) { _ = try disk.verifiedImageURL(for: record) }
+                try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
+            },
+            deleteRemote: { record in
+                self.remoteDeletionMessage = "正在删除远程图片：\(record.file.name)"
+                let source = try ServerAddress.normalize(record.server)
+                var request = try FileLibraryPolicy.deleteRequest(for: record.file, server: source)
+                request.allowsCellularAccess = self.defaults.bool(forKey: "allowCellular")
+                let (data, response) = try await self.session.data(for: request)
+                try FileLibraryPolicy.validateDeletionResponse(response, data: data, for: record.file, server: source)
+                if self.server == plan.server, self.serverGeneration == plan.generation {
+                    self.catalog.removeAll { $0 == record.file }
+                }
+            })
+        notice = ([result.summary] + result.details + result.failures).joined(separator: "\n")
     }
 
     func cancel(_ record: LibraryFileRecord) {
@@ -166,9 +316,14 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
         task?.cancel()
         do { try disk?.saveRecords(next) }
         catch { errorMessage = "取消已生效，但状态保存失败：\(error.localizedDescription)" }
+        finishQueuedImage(record, failure: "下载已取消")
     }
 
     @discardableResult func delete(_ record: LibraryFileRecord) -> Bool {
+        guard !deletingRemote else {
+            errorMessage = "正在核验并删除远程图片，请稍后再删除本地副本。"
+            return false
+        }
         guard let disk = disk else { return false }
         guard let current = records.first(where: { $0.taskToken == record.taskToken }) else {
             errorMessage = "此文件的下载记录已变化，请关闭旧提示并重新确认删除。"
@@ -239,6 +394,7 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
         records = next
         do { try disk?.saveRecords(next) }
         catch { errorMessage = "下载失败，状态保存也未完成：\(error.localizedDescription)" }
+        finishQueuedImage(record, failure: message)
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
@@ -273,6 +429,7 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
             lastProgress.removeValue(forKey: record.id)
             do { try disk.saveRecords(next) }
             catch { errorMessage = "文件已下载，但索引更新失败：\(error.localizedDescription)" }
+            finishQueuedImage(record)
         } catch { fail(record, message: error.localizedDescription) }
     }
 

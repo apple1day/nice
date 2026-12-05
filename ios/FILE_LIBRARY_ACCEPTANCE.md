@@ -1,8 +1,10 @@
-# iOS 1.3.14（26）图片与普通文件验收
+# iOS 1.3.15（27）图片下载与远程清理验收
 
 ## 自动化范围
 
 `FileLibraryTests` 覆盖编码文件名、图片类型策略、非法路径和跨源下载地址、不同服务器同名文件隔离、HTTP/Content-Length/实际字节不一致、0 字节文件、符号链接路径、删除持久化与晚回调、索引写入失败回滚、重启中断恢复、真实 URLSession 下载回调及重复启动去重、图片下采样上限与损坏图片。
+
+`FileRemoteDeletionTests` 验证旧版无版本清单兼容、同名同大小版本替换、ETag 和实际内容校验、同尺寸本地修改、编码删除地址、旧服务 HTML 200 响应拒绝、单次确认快照、跨服及 A→B→A 切换、异步核验后的下载实例重查、失败继续且保留本地副本。下载取消与批量队列、远程操作锁还通过 URLProtocol 测试覆盖。
 
 `FileLibraryUITests/testImagesPreviewOrdinaryFilesDoNotAndDeletionNeedsConfirmation` 使用 `--ui-test-file-library`：隔离临时目录中生成 PNG 和 TXT；走正式列表、图片查看与删除流程，验证 TXT 没有图片入口、取消删除保留文件、确认删除仅删除指定记录、图片页删除后返回空列表。该 fixture 不联网，不使用用户下载目录。
 
@@ -14,6 +16,7 @@ xcodebuild test \
   -scheme NiceVideos \
   -destination 'platform=iOS Simulator,id=SIMULATOR_ID' \
   -only-testing:NiceVideosTests/FileLibraryTests \
+  -only-testing:NiceVideosTests/FileRemoteDeletionTests \
   -only-testing:NiceVideosUITests/FileLibraryUITests
 ```
 
@@ -24,6 +27,12 @@ xcodebuild test \
 | 场景 | 操作 | 通过标准 |
 | --- | --- | --- |
 | 图片下载与离线查看 | 新服务端媒体目录放 JPEG、PNG，App 下载后断网打开 | 本地仍显示图片，名称与大小正确，视频列表不混入图片 |
+| 图片批量下载 | 图片筛选和搜索后点一键下载，再停止排队/取消单项 | 只处理可见图片；最多两项并发；取消后队列状态能结束，不影响普通文件 |
+| 远程批量清理 | 完整下载多张图片后点删除远程已下载图片，先取消再确认 | 取消无删除；确认只清理已确认图片，服务器列表更新，本地仍可离线查看 |
+| 图片版本替换 | 下载后把服务端同名图片换为同尺寸不同内容，再确认旧列表删除 | 服务器拒绝旧版本；新图保留，App 显示失败并刷新 |
+| 本地内容变化 | 下载后在系统文件中将副本改为相同尺寸不同内容，再清理远程 | 内容核验失败，远程原图保留 |
+| 切服/旧确认 | 确认弹窗或批次运行中切换服务器，包括 A→B→A | 旧确认不复用；剩余操作停止，当前服务器列表刷新 |
+| 旧文件版本 | 升级前已有下载记录，服务端升级后再次刷新 | 旧图仍可查看；重新下载当前版本后才可远程删除 |
 | 普通文件 | 放 PDF、ZIP、TXT 和 0 字节 TXT，各下载一次 | 文件保存成功；普通文件无打开/预览入口，0 字节记录可删除 |
 | 不支持或损坏图片 | 放扩展名正确但内容损坏的图片，下载后查看 | 显示读取失败；关闭和删除仍可用，App 不崩溃 |
 | 大图片 | 下载高分辨率图片后查看 | UI 保持可操作，预览最长边不超过 2560 像素，原文件大小保持不变 |
