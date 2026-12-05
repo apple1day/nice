@@ -72,6 +72,14 @@ struct ServerCatalogView: View {
 
     var body: some View {
         List {
+            Section {
+                NavigationLink {
+                    FileLibraryTab(videoStore: store, initiallyShowingServer: true)
+                } label: {
+                    Label("图片与文件下载", systemImage: "photo.on.rectangle")
+                }
+                .accessibilityIdentifier("serverImageLibrary")
+            }
             VideoListFilterPicker(selection: $filter)
             downloadedDeletionSection
             Section {

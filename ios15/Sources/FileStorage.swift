@@ -8,9 +8,19 @@ struct LibraryFile: Codable, Equatable, Sendable, Identifiable {
     let contentType: String
     let downloadUrl: String
     let kind: String
+    let version: String?
     var id: String { name }
     var isImage: Bool {
         kind == "image" && FilePolicy.imageExtensions.contains((name as NSString).pathExtension.lowercased())
+    }
+
+    init(name: String, size: Int64, contentType: String, downloadUrl: String, kind: String, version: String? = nil) {
+        self.name = name
+        self.size = size
+        self.contentType = contentType
+        self.downloadUrl = downloadUrl
+        self.kind = kind
+        self.version = version
     }
 }
 
@@ -39,6 +49,62 @@ struct FileFailure: LocalizedError {
     var errorDescription: String? { message }
 }
 
+struct RemoteImageDeletionPlan: Identifiable {
+    let id = UUID()
+    let server: String
+    let connection: UUID
+    let records: [StoredFile]
+}
+
+struct RemoteImageDeletionResult {
+    var deleted = 0
+    var skipped = 0
+    var failures: [String] = []
+    var summary: String {
+        (["远程删除成功 \(deleted) 张，跳过 \(skipped) 张，失败 \(failures.count) 张。本地副本保留。"] + failures)
+            .joined(separator: "\n")
+    }
+}
+
+enum RemoteImageDeletion {
+    @MainActor static func run(_ plan: RemoteImageDeletionPlan,
+                              connectionIsCurrent: () -> Bool,
+                              currentRecord: (StoredFile) -> StoredFile?,
+                              verifyLocal: (StoredFile) async throws -> Void,
+                              deleteRemote: (StoredFile) async throws -> Void,
+                              didDelete: (StoredFile) -> Void) async -> RemoteImageDeletionResult {
+        var result = RemoteImageDeletionResult()
+        var handled = Set<String>()
+        for (offset, snapshot) in plan.records.enumerated() {
+            guard !Task.isCancelled, connectionIsCurrent() else {
+                result.skipped += plan.records.count - offset
+                break
+            }
+            guard handled.insert(snapshot.id).inserted, snapshot.server == plan.server,
+                  snapshot.file.isImage, currentRecord(snapshot) == snapshot else {
+                result.skipped += 1
+                continue
+            }
+            do {
+                _ = try FilePolicy.remoteDeleteRequest(snapshot)
+                try await verifyLocal(snapshot)
+                // Verification crosses an actor boundary. Recheck the confirmation
+                // snapshot and connection generation before issuing a destructive request.
+                guard !Task.isCancelled, connectionIsCurrent(), currentRecord(snapshot) == snapshot else {
+                    result.skipped += 1
+                    continue
+                }
+                try await deleteRemote(snapshot)
+                result.deleted += 1
+                didDelete(snapshot)
+            } catch {
+                result.failures.append(snapshot.file.name + "：" + error.localizedDescription)
+            }
+        }
+        return result
+    }
+}
+
 enum FilePolicy {
     static let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "tif", "tiff", "avif"]
 
@@ -63,9 +129,14 @@ enum FilePolicy {
             && !name.unicodeScalars.contains { $0.properties.generalCategory == .control }
     }
 
+    static func validVersion(_ version: String) -> Bool {
+        version.count == 64 && version.allSatisfy { "0123456789abcdef".contains($0) }
+    }
+
     static func downloadURL(_ file: LibraryFile, server base: URL) throws -> URL {
         let base = try server(base)
         guard validName(file.name), file.size >= 0, ["image", "file"].contains(file.kind),
+              file.version.map(validVersion) ?? true,
               let route = URLComponents(string: file.downloadUrl), route.scheme == nil, route.host == nil,
               route.user == nil, route.password == nil, route.query == nil, route.fragment == nil,
               route.path == "/api/file-download/" + file.name else {
@@ -80,8 +151,54 @@ enum FilePolicy {
 
     static func identity(_ file: LibraryFile, server base: URL) throws -> String {
         _ = try downloadURL(file, server: base)
-        let key = try server(base).absoluteString + "\n" + file.name + "\n" + String(file.size)
+        // Keep the exact old identity for existing indexes without a version.
+        var key = try server(base).absoluteString + "\n" + file.name + "\n" + String(file.size)
+        if let version = file.version { key += "\n" + version }
         return SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func downloadRequest(_ file: LibraryFile, server base: URL) throws -> URLRequest {
+        var request = URLRequest(url: try downloadURL(file, server: base))
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if let version = file.version { request.setValue("\"" + version + "\"", forHTTPHeaderField: "If-Match") }
+        return request
+    }
+
+    static func remoteDeleteRequest(_ record: StoredFile) throws -> URLRequest {
+        guard record.file.isImage, let version = record.file.version, validVersion(version),
+              let source = URL(string: record.server),
+              try server(source).absoluteString == record.server,
+              try identity(record.file, server: source) == record.id else {
+            throw FileFailure(message: "此图片尚未校验服务器版本，请更新服务端并重新下载后再删除远程图片")
+        }
+        var components = URLComponents(url: try downloadURL(record.file, server: source), resolvingAgainstBaseURL: false)!
+        components.path = "/api/files/" + record.file.name
+        guard let url = components.url else { throw FileFailure(message: "无法生成远程图片删除地址") }
+        var request = URLRequest(url: url)
+        request.httpMethod = "DELETE"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 30
+        request.setValue("\"" + version + "\"", forHTTPHeaderField: "If-Match")
+        return request
+    }
+
+    static func validateRemoteDeletion(data: Data, response: URLResponse, request: URLRequest, name: String) throws {
+        guard let http = response as? HTTPURLResponse, http.url == request.url else {
+            throw FileFailure(message: "远程删除响应地址无效")
+        }
+        if http.statusCode == 412 {
+            throw FileFailure(message: "服务器图片已变化，已保留远程文件；刷新并下载新版本后重试")
+        }
+        if http.statusCode == 404 { throw FileFailure(message: "服务器图片不存在，未计为删除成功") }
+        if http.statusCode == 405 || http.statusCode == 428 {
+            throw FileFailure(message: "服务器暂不支持此版本的图片删除，请更新服务端")
+        }
+        struct Result: Decodable { let deleted: String }
+        guard http.statusCode == 200,
+              let result = try? JSONDecoder().decode(Result.self, from: data), result.deleted == name else {
+            throw FileFailure(message: "服务器未确认删除图片（HTTP \(http.statusCode)），请刷新列表核实")
+        }
     }
 
     static func filename(_ file: LibraryFile, server base: URL) throws -> String {
@@ -139,6 +256,15 @@ actor FileStorage {
         return url(record)
     }
 
+    /// Remote deletion requires the bytes still on this device, not just a download label.
+    func verifyRemoteCopy(_ record: StoredFile) throws {
+        _ = try FilePolicy.remoteDeleteRequest(record)
+        let local = try localURL(record)
+        guard try contentVersion(local) == record.file.version else {
+            throw FileFailure(message: "本地图片内容已变化，已保留服务器图片")
+        }
+    }
+
     func install(_ temporary: URL, response: HTTPURLResponse, file: LibraryFile,
                  server base: URL, installationID: UUID) throws -> StoredFile {
         defer { _ = Darwin.unlink(temporary.path) }
@@ -150,6 +276,12 @@ actor FileStorage {
               let info = try metadata(temporary), info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
               info.st_size == file.size else {
             throw FileFailure(message: "下载失败或文件大小不一致，请刷新后重试")
+        }
+        if let version = file.version {
+            guard response.value(forHTTPHeaderField: "ETag") == "\"" + version + "\"",
+                  try contentVersion(temporary) == version else {
+                throw FileFailure(message: "图片版本或内容校验失败，请刷新服务器列表后重试")
+            }
         }
         try load()
         let record = StoredFile(id: try FilePolicy.identity(file, server: base), file: file,
@@ -205,6 +337,35 @@ actor FileStorage {
     }
 
     private func url(_ record: StoredFile) -> URL { folder.appendingPathComponent(record.filename) }
+
+    private func contentVersion(_ url: URL) throws -> String {
+        let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var before = stat()
+        guard fstat(descriptor, &before) == 0, before.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
+            throw FileFailure(message: "图片已不再是普通文件，已停止操作")
+        }
+        var digest = SHA256()
+        while let bytes = try handle.read(upToCount: 1024 * 1024), !bytes.isEmpty { digest.update(data: bytes) }
+        var after = stat()
+        guard fstat(descriptor, &after) == 0, let current = try metadata(url),
+              before.st_dev == after.st_dev, before.st_ino == after.st_ino, before.st_size == after.st_size,
+              before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec,
+              before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
+              before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec,
+              before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec,
+              current.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), current.st_dev == after.st_dev,
+              current.st_ino == after.st_ino, current.st_size == after.st_size,
+              current.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec,
+              current.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
+              current.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec,
+              current.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else {
+            throw FileFailure(message: "校验期间图片已变化，请刷新后重试")
+        }
+        return digest.finalize().map { String(format: "%02x", $0) }.joined()
+    }
 
     private func load() throws {
         try prepare()
