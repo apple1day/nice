@@ -2,9 +2,9 @@ import Foundation
 import CryptoKit
 import Darwin
 
-enum LibraryFileKind: String, Codable { case image, file }
+enum LibraryFileKind: String, Codable, Sendable { case image, file }
 
-struct LibraryFile: Codable, Identifiable, Hashable {
+struct LibraryFile: Codable, Identifiable, Hashable, Sendable {
     let name: String
     let size: Int64
     let contentType: String
@@ -154,9 +154,9 @@ enum FileLibraryPolicy {
     }
 }
 
-enum LibraryFileState: String, Codable { case downloading, complete, failed, missing }
+enum LibraryFileState: String, Codable, Sendable { case downloading, complete, failed, missing }
 
-struct LibraryFileRecord: Codable, Identifiable, Equatable {
+struct LibraryFileRecord: Codable, Identifiable, Equatable, Sendable {
     let id: String
     let file: LibraryFile
     let server: String
@@ -180,6 +180,35 @@ private struct LibraryFileManifest: Codable {
     let records: [LibraryFileRecord]
 }
 
+fileprivate struct FileDownloadIdentity: Equatable, Sendable {
+    let device: Int64
+    let inode: UInt64
+    let size: Int64
+    let modifiedSeconds: Int64
+    let modifiedNanoseconds: Int64
+    let changedSeconds: Int64
+    let changedNanoseconds: Int64
+
+    init(at url: URL) throws {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw ClientError("下载内容不是普通文件。") }
+        device = Int64(info.st_dev)
+        inode = UInt64(info.st_ino)
+        size = Int64(info.st_size)
+        modifiedSeconds = Int64(info.st_mtimespec.tv_sec)
+        modifiedNanoseconds = Int64(info.st_mtimespec.tv_nsec)
+        changedSeconds = Int64(info.st_ctimespec.tv_sec)
+        changedNanoseconds = Int64(info.st_ctimespec.tv_nsec)
+    }
+}
+
+struct ValidatedLibraryDownload: Sendable {
+    let location: URL
+    let record: LibraryFileRecord
+    fileprivate let identity: FileDownloadIdentity
+}
+
 // Independent of the video library: these payloads never become playback items.
 // Every source and file version gets its own directory, including on case-insensitive APFS.
 final class FileLibraryStorage {
@@ -188,6 +217,7 @@ final class FileLibraryStorage {
     private let fm = FileManager.default
     private var manifest: URL { root.appendingPathComponent("files.json") }
     private var removals: URL { root.appendingPathComponent("removals", isDirectory: true) }
+    private var downloadStaging: URL { root.appendingPathComponent("download-staging", isDirectory: true) }
 
     init(root: URL? = nil, documents: URL? = nil) throws {
         self.root = try root ?? FileManager.default.url(for: .applicationSupportDirectory,
@@ -290,18 +320,55 @@ final class FileLibraryStorage {
         try JSONEncoder().encode(LibraryFileManifest(records: records)).write(to: manifest, options: .atomic)
     }
 
-    func install(temp: URL, response: URLResponse?, record: LibraryFileRecord) throws {
+    // URLSession deletes its temporary download after the delegate returns.
+    // Move it into an app-private, unique path before starting background work.
+    func stageDownload(temp: URL, record: LibraryFileRecord) throws -> URL {
+        try validate(record)
+        _ = try FileDownloadIdentity(at: temp)
+        try ensureDirectory(downloadStaging)
+        let location = downloadStaging.appendingPathComponent(UUID().uuidString)
+        try fm.moveItem(at: temp, to: location)
+        return location
+    }
+
+    // Called once when restoring this store, before starting any new transfer.
+    // Only our UUID-named ordinary staging files are eligible for cleanup.
+    func clearAbandonedDownloadStaging() throws {
+        guard let type = try itemType(downloadStaging) else { return }
+        guard type == .typeDirectory else { throw ClientError("下载暂存目录异常，已保留现有文件。") }
+        for file in try fm.contentsOfDirectory(at: downloadStaging, includingPropertiesForKeys: nil) {
+            if UUID(uuidString: file.lastPathComponent) != nil, try itemType(file) == .typeRegular {
+                try fm.removeItem(at: file)
+            }
+        }
+    }
+
+    // Pure file validation: execute off the main queue. The immutable witness
+    // lets the short final commit detect replacement during the actor hop.
+    static func validateDownload(temp: URL, response: URLResponse?, record: LibraryFileRecord) throws -> ValidatedLibraryDownload {
         try FileLibraryPolicy.validateResponse(response, for: record)
-        guard try itemType(temp) == .typeRegular,
-              (try fm.attributesOfItem(atPath: temp.path)[.size] as? NSNumber)?.int64Value == record.file.size else {
+        let identity = try FileDownloadIdentity(at: temp)
+        guard identity.size == record.file.size else {
             throw ClientError("下载内容不完整或大小不匹配，请刷新列表后重试。")
         }
         if let version = record.file.version, try FileLibraryPolicy.digestFile(at: temp) != version {
             throw ClientError("图片内容与服务器版本不一致，请刷新列表后重新下载。")
         }
+        guard try FileDownloadIdentity(at: temp) == identity else { throw ClientError("校验期间下载文件已变化，请重新下载。") }
+        return ValidatedLibraryDownload(location: temp, record: record, identity: identity)
+    }
+
+    func installValidated(_ download: ValidatedLibraryDownload, record: LibraryFileRecord) throws {
+        guard download.record == record, try FileDownloadIdentity(at: download.location) == download.identity else {
+            throw ClientError("下载内容或任务已变化，请重新下载。")
+        }
         let destination = try payloadURL(for: record, createDirectories: true)
         guard try itemType(destination) == nil else { throw ClientError("本地已有该文件，请先删除后再下载。") }
-        try fm.moveItem(at: temp, to: destination)
+        try fm.moveItem(at: download.location, to: destination)
+    }
+
+    func install(temp: URL, response: URLResponse?, record: LibraryFileRecord) throws {
+        try installValidated(Self.validateDownload(temp: temp, response: response, record: record), record: record)
     }
 
     // The manifest is the commit point. A failed write restores the payload;

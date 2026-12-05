@@ -227,8 +227,12 @@ struct FileLibraryView: View {
 
     @ViewBuilder private func actions(_ record: LibraryFileRecord) -> some View {
         if record.state == .downloading {
-            ProgressView(value: store.progress[record.id] ?? 0)
-            Text("正在下载 \(Int((store.progress[record.id] ?? 0) * 100))%").font(.caption).foregroundStyle(.secondary)
+            if store.isVerifying(record) {
+                ProgressView("正在保存图片或文件…")
+            } else {
+                ProgressView(value: store.progress[record.id] ?? 0)
+                Text("正在下载 \(Int((store.progress[record.id] ?? 0) * 100))%").font(.caption).foregroundStyle(.secondary)
+            }
         } else if let message = record.message {
             Text(message).font(.caption).foregroundStyle(.secondary)
         } else if record.state == .complete {
