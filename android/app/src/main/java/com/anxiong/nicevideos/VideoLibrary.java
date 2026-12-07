@@ -25,6 +25,7 @@ import java.io.FileNotFoundException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.List;
@@ -36,8 +37,40 @@ import java.util.UUID;
 final class VideoLibrary {
     static final String READY = "ready", TRANSFER = "transfer", FAILED = "failed";
     static final String PUBLIC_FOLDER = "NiceVideos";
+    // Shared by all activities/library instances in this process. A stopped UI
+    // does not end an already-sent DELETE, so its copy stays protected until the
+    // worker actually receives a response or fails.
+    private static final Map<String, RemoteDeletionLease> remoteDeletionLeases = new HashMap<>();
     final Context context;
     final SharedPreferences prefs;
+
+    static final class RemoteDeletionLease implements AutoCloseable {
+        private final String id;
+        private RemoteDeletionLease(String id) { this.id = id; }
+        @Override public void close() {
+            synchronized (VideoLibrary.class) {
+                // An old/duplicate close must never release a newer operation.
+                if (remoteDeletionLeases.get(id) == this) remoteDeletionLeases.remove(id);
+            }
+        }
+    }
+
+    RemoteDeletionLease protectRemoteDeletion(String id) throws IOException {
+        synchronized (VideoLibrary.class) {
+            requireLocalMutationAllowed(id);
+            if (find(id) == null) throw new IOException("本机下载记录已更改，远端文件已保留。");
+            RemoteDeletionLease lease = new RemoteDeletionLease(id);
+            remoteDeletionLeases.put(id, lease);
+            return lease;
+        }
+    }
+
+    void requireLocalMutationAllowed(String id) throws IOException {
+        synchronized (VideoLibrary.class) {
+            if (remoteDeletionLeases.containsKey(id))
+                throw new IOException("正在核验并清理这部影片的服务器原片，请等待处理完成后再更改本机副本。");
+        }
+    }
 
     static final class Entry {
         final String id;
@@ -46,6 +79,8 @@ final class VideoLibrary {
         boolean favorite, publicDownload, restoredPrivate, direct;
         String publicUri = "";
         // The immutable version supplied in this DownloadManager job's If-Match.
+        // This and the first observed stat are not content proof: public bytes
+        // must match the original server generation's digest before every cleanup.
         // Legacy records intentionally have no authority to delete a server file.
         String remoteVersion = "";
         String localIdentity = "";
@@ -298,8 +333,9 @@ final class VideoLibrary {
         }
     }
 
-    void forget(Entry e) {
+    void forget(Entry e) throws IOException {
         synchronized (VideoLibrary.class) {
+            requireLocalMutationAllowed(e.id);
             prefs.edit().remove("movie." + e.id).apply();
         }
     }
@@ -372,6 +408,7 @@ final class VideoLibrary {
 
     boolean forgetIfMissing(String id) {
         synchronized (VideoLibrary.class) {
+            if (remoteDeletionLeases.containsKey(id)) return false;
             Entry current = find(id);
             if (current == null || !missingLocalFile(current)) return false;
             return prefs.edit().remove("movie." + id).commit();
@@ -380,6 +417,7 @@ final class VideoLibrary {
 
     void remove(Entry entry) throws IOException {
         synchronized (VideoLibrary.class) {
+            requireLocalMutationAllowed(entry.id);
             Entry e = find(entry.id);
             if (e == null) return;
             if (e.downloaded()) {
@@ -427,6 +465,7 @@ final class VideoLibrary {
             }
             if (prior != null) prior = find(prior.id);
             if (prior != null && !sameDownload(movie, prior)) prior = null;
+            if (prior != null) requireLocalMutationAllowed(prior.id);
             if (prior != null && !FAILED.equals(prior.state) && !missingPublicFile(prior)) return false;
             if (prior != null && !prior.publicDownload) removeTransfer(prior);
             Entry e = prior == null ? new Entry(UUID.randomUUID().toString()) : prior;
@@ -547,7 +586,14 @@ final class VideoLibrary {
                     String mime = c.getString(c.getColumnIndexOrThrow(DownloadManager.COLUMN_MEDIA_TYPE));
                     if (invalidVideoPayload(fd, mime) || (e.direct && !containsVideo(fd))) {
                         t.state = FAILED; t.label = "链接未返回可识别的视频文件";
-                        manager().remove(e.job);
+                        // A public file may have been edited since DownloadManager
+                        // completed, even before this app first observes completion.
+                        // A failed validation cannot authorize deleting those bytes.
+                        if (e.publicDownload) t.label += "，公共文件已保留供核对";
+                        else synchronized (VideoLibrary.class) {
+                            requireLocalMutationAllowed(e.id);
+                            manager().remove(e.job);
+                        }
                     } else if (size > 0 && (expected < 0 || size == expected)) {
                         t.state = READY;
                         t.bytes = size;

@@ -90,7 +90,7 @@ final class DownloadThenDelete {
                 deleted += result.deleted;
                 skipped += result.skipped;
                 failed += result.failed;
-                if (result.failed > 0 && firstError.isEmpty()) firstError = movie.name + "：远端删除失败";
+                if (!result.reason().isEmpty() && firstError.isEmpty()) firstError = result.reason();
                 progress.changed("已删除 " + deleted + " 部，跳过 " + skipped + " 部，失败 " + failed + " 部。", result.deleted > 0);
             } catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();

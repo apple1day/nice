@@ -197,7 +197,7 @@ function openWatch(index) {
   currentWatchVideo = v;
   watchTitle.textContent = v.name;
   watchVideo.src = v.url;
-  watchVideo.play().catch(() => {});
+  if (!viewWatch.classList.contains('hidden')) watchVideo.play().catch(() => {});
   renderWatchList();
   const active = watchList.querySelector('.watch-item.active');
   if (active) active.scrollIntoView({ block: 'nearest' });
@@ -235,7 +235,10 @@ async function deleteVideoSnapshot(video) {
     showToast('已删除: ' + v.name);
     const refreshed = await loadVideos();
     if (currentWatchVideo === playbackAtConfirmation && sameVideoVersion(currentWatchVideo, v)) {
-      const next = refreshed ? successors.find(item => videoIndex(item) >= 0) : null;
+      // A card delete or a tab switch while the request is pending must not
+      // start an invisible player behind the library view.
+      const next = refreshed && !viewWatch.classList.contains('hidden')
+        ? successors.find(item => videoIndex(item) >= 0) : null;
       if (next) openWatch(videoIndex(next));
       else clearWatchPlayback();
     }

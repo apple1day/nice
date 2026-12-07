@@ -38,7 +38,10 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -59,10 +62,15 @@ public final class ServerDownloadTest {
         final List<String> transferEvents = new CopyOnWriteArrayList<>();
         final List<String> deleteValidators = new CopyOnWriteArrayList<>();
         final List<String> downloadValidators = new CopyOnWriteArrayList<>();
+        final List<String> digestValidators = new CopyOnWriteArrayList<>();
+        final CountDownLatch digestReached = new CountDownLatch(1), deleteReached = new CountDownLatch(1);
+        volatile CountDownLatch digestGate, deleteGate;
         volatile int listedSize;
         volatile int revision;
+        volatile int deleteStatus = 200;
+        volatile String digestOverride;
         volatile Exception failure;
-        volatile boolean downloaded, rejectDeletion, removed, truncateFirst, replaceOnDelete, omitVersion, omitCapability;
+        volatile boolean downloaded, rejectDeletion, removed, truncateFirst, replaceOnDelete, omitVersion, omitCapability, omitDigest;
         LocalServer() throws Exception {
             try (InputStream input = InstrumentationRegistry.getInstrumentation().getContext()
                     .getAssets().open("moving-sbs.mp4"); ByteArrayOutputStream buffer = new ByteArrayOutputStream()) {
@@ -82,8 +90,11 @@ public final class ServerDownloadTest {
         String version(String name) throws Exception {
             byte[] identity = (name + ":" + (NAME.equals(name) ? listedSize : media.length) + ":" + revision)
                     .getBytes(StandardCharsets.UTF_8);
+            return digest(identity);
+        }
+        private String digest(byte[] bytes) throws Exception {
             StringBuilder token = new StringBuilder();
-            for (byte b : MessageDigest.getInstance("SHA-256").digest(identity)) token.append(String.format("%02x", b));
+            for (byte b : MessageDigest.getInstance("SHA-256").digest(bytes)) token.append(String.format("%02x", b));
             return token.toString();
         }
         private JSONObject row(String name, int size) throws Exception {
@@ -125,11 +136,18 @@ public final class ServerDownloadTest {
                         String validator = "\"" + version(target) + "\"";
                         String ifMatch = requestHeaders.get("if-match");
                         boolean mismatch = ifMatch != null && !ifMatch.equals(validator);
+                        boolean verifyDigest = movie && "HEAD".equals(request[0])
+                                && "sha256".equals(requestHeaders.get("x-nice-video-verify"));
+                        if (verifyDigest) {
+                            digestValidators.add(ifMatch == null ? "" : ifMatch);
+                            awaitGate(digestGate, digestReached);
+                        }
                         if (delete) {
                             deletes.add(target);
                             deleteValidators.add(ifMatch == null ? "" : ifMatch);
                             transferEvents.add("DELETE " + target);
-                            if (!rejectDeletion && ifMatch != null && !mismatch && NAME.equals(target)) removed = true;
+                            awaitGate(deleteGate, deleteReached);
+                            if (!rejectDeletion && deleteStatus == 200 && ifMatch != null && !mismatch && NAME.equals(target)) removed = true;
                         }
                         if (movie && "GET".equals(request[0])) downloadValidators.add(ifMatch == null ? "" : ifMatch);
                         byte[] response = list ? index() : movie ? (path.endsWith(NAME)
@@ -137,13 +155,17 @@ public final class ServerDownloadTest {
                         if (delete) response = new JSONObject().put("deleted", target).put("version", version(target))
                                 .toString().getBytes(StandardCharsets.UTF_8);
                         String status = list || movie || delete ? "200 OK" : "404 Not Found";
+                        if (delete) status = deleteStatus + " Test";
                         if (delete && rejectDeletion) status = "500 Internal Server Error";
-                        if (delete && ifMatch == null) status = "428 Precondition Required";
+                        if ((delete || verifyDigest) && ifMatch == null) status = "428 Precondition Required";
                         if ((delete || movie) && mismatch) { status = "412 Precondition Failed"; response = new byte[0]; }
+                        if (delete && deleteStatus == 204) response = new byte[0];
                         String headers = "HTTP/1.1 " + status
                                 + "\r\nContent-Type: " + (movie ? "video/mp4" : "application/json")
                                 + (movie ? "\r\nETag: " + validator : "")
                                 + (!omitCapability ? "\r\nX-Nice-Video-Version: 1" : "")
+                                + (verifyDigest && !omitDigest ? "\r\nX-Nice-Video-SHA256: "
+                                        + (digestOverride == null ? digest(response) : digestOverride) : "")
                                 + "\r\nContent-Length: " + response.length + "\r\nConnection: close\r\n\r\n";
                         OutputStream out = connection.getOutputStream();
                         out.write(headers.getBytes(StandardCharsets.US_ASCII));
@@ -157,7 +179,16 @@ public final class ServerDownloadTest {
                 }
             } catch (Exception ex) { if (!socket.isClosed()) failure = ex; }
         }
-        @Override public void close() throws IOException { socket.close(); }
+        private static void awaitGate(CountDownLatch gate, CountDownLatch reached) throws Exception {
+            if (gate == null) return;
+            reached.countDown();
+            if (!gate.await(20, TimeUnit.SECONDS)) throw new IOException("Test response was not released");
+        }
+        @Override public void close() throws IOException {
+            if (digestGate != null) digestGate.countDown();
+            if (deleteGate != null) deleteGate.countDown();
+            socket.close();
+        }
     }
 
     private static TextView label(View v, String text) {
@@ -298,6 +329,19 @@ public final class ServerDownloadTest {
                 assertEquals(1, DownloadedServerDeletion.run(plan, library, () -> true).failed);
                 assertTrue(server.deletes.isEmpty());
                 server.omitCapability = false;
+                server.omitDigest = true;
+                DownloadedServerDeletion.Result legacyProof = DownloadedServerDeletion.run(plan, library, () -> true);
+                assertEquals(1, legacyProof.failed);
+                assertTrue(legacyProof.summary(), legacyProof.summary().contains("更新视频服务"));
+                assertTrue(server.deletes.isEmpty());
+                server.omitDigest = false;
+                server.digestOverride = "invalid";
+                assertEquals(1, DownloadedServerDeletion.run(plan, library, () -> true).failed);
+                assertTrue(server.deletes.isEmpty());
+                server.digestOverride = downloaded.version;
+                assertEquals(1, DownloadedServerDeletion.run(plan, library, () -> true).skipped);
+                assertTrue(server.deletes.isEmpty());
+                server.digestOverride = null;
                 server.replaceOnDelete = true;
                 DownloadedServerDeletion.Result result = DownloadedServerDeletion.run(plan, library, () -> true);
                 assertEquals(0, result.deleted);
@@ -351,6 +395,202 @@ public final class ServerDownloadTest {
             } finally {
                 for (VideoLibrary.Entry e : library.all()) if (e.source.startsWith(base + "/")) library.remove(e);
             }
+        }
+    }
+
+    @Test @SdkSuppress(minSdkVersion = 29)
+    public void publicFileEditedBeforeFirstAppPollCannotAuthorizeSourceDeletion() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        VideoLibrary library = new VideoLibrary(context);
+        try (LocalServer server = new LocalServer()) {
+            String base = server.address();
+            try {
+                ServerVideos.Movie original = ServerVideos.list(base).get(0);
+                assertTrue(library.enqueue(original, null));
+                VideoLibrary.Entry pending = library.all().stream()
+                        .filter(e -> VideoLibrary.sameDownload(original, e)).findFirst().get();
+                File published = awaitSystemCompletionWithoutAppPoll(library, pending);
+                byte[] edited = server.media.clone();
+                edited[edited.length - 1] ^= 1;
+                writePublishedByte(published, edited.length - 1, edited[edited.length - 1]);
+                assertEquals(server.media.length, published.length());
+                assertEquals(VideoLibrary.TRANSFER, library.find(pending.id).state);
+
+                // The first app poll sees only the externally edited bytes. Its
+                // stable identity must not be mistaken for download content proof.
+                completeSystemDownload(library, original);
+                VideoLibrary.Entry observed = library.find(pending.id);
+                assertEquals(VideoLibrary.READY, observed.state);
+                assertEquals(original.version, observed.remoteVersion);
+                try (android.os.ParcelFileDescriptor fd = library.openRemoteDeletionCopy(observed)) {
+                    assertEquals(observed.localIdentity, VideoLibrary.localIdentity(fd));
+                }
+                assertTrue("Ordinary downloads must not request full-file hashes", server.digestValidators.isEmpty());
+                DownloadedServerDeletion.Plan plan = DownloadedServerDeletion.plan(base,
+                        Collections.singletonList(original), Collections.singletonList(observed));
+                assertEquals(1, plan.size());
+                DownloadedServerDeletion.Result result = DownloadedServerDeletion.run(plan, library, () -> true);
+                assertEquals(0, result.deleted);
+                assertEquals(1, result.skipped);
+                assertEquals(0, result.failed);
+                assertEquals(Collections.singletonList("\"" + original.version + "\""), server.digestValidators);
+                assertTrue(server.deletes.isEmpty());
+                assertFalse(server.removed);
+                assertEquals(VideoLibrary.READY, library.find(pending.id).state);
+                assertArrayEquals(edited, Files.readAllBytes(published.toPath()));
+            } finally {
+                for (VideoLibrary.Entry e : library.all()) if (e.source.startsWith(base + "/")) library.remove(e);
+            }
+        }
+    }
+
+    @Test @SdkSuppress(minSdkVersion = 27)
+    public void pendingDigestAndDeleteProtectOnlyTheirLocalCopyAcrossLibraryInstances() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        VideoLibrary library = new VideoLibrary(context);
+        VideoLibrary otherScreen = new VideoLibrary(context);
+        try (LocalServer server = new LocalServer()) {
+            String base = server.address();
+            ServerVideos.Movie original = ServerVideos.list(base).get(0);
+            VideoLibrary.Entry copy = new VideoLibrary.Entry(UUID.randomUUID().toString());
+            copy.name = original.name; copy.source = original.url; copy.bytes = original.bytes;
+            copy.remoteVersion = original.version; copy.disk = copy.id + ".mp4";
+            Files.write(library.file(copy).toPath(), server.media);
+            try (android.os.ParcelFileDescriptor fd = library.openMovie(copy)) {
+                copy.localIdentity = VideoLibrary.localIdentity(fd);
+            }
+            assertTrue(library.saveCommitted(copy));
+            DownloadedServerDeletion.Plan plan = DownloadedServerDeletion.plan(base,
+                    Collections.singletonList(original), Collections.singletonList(copy));
+            assertEquals(1, plan.size());
+            server.digestGate = new CountDownLatch(1);
+            server.deleteGate = new CountDownLatch(1);
+            AtomicBoolean current = new AtomicBoolean(true);
+            FutureTask<DownloadedServerDeletion.Result> operation = new FutureTask<>(
+                    () -> DownloadedServerDeletion.run(plan, library, current::get));
+            Thread worker = new Thread(operation, "NiceTestCleanup");
+            worker.start();
+            try {
+                assertTrue("Digest request did not start", server.digestReached.await(10, TimeUnit.SECONDS));
+                assertCopyProtected(() -> otherScreen.remove(copy));
+                assertCopyProtected(() -> otherScreen.forget(copy));
+                assertCopyProtected(() -> otherScreen.enqueue(original, copy));
+                assertCopyProtected(() -> new LegacyDownloadMigration(otherScreen).migrate(copy.id));
+                assertCopyProtected(() -> {
+                    try (VideoLibrary.RemoteDeletionLease duplicate = otherScreen.protectRemoteDeletion(copy.id)) { }
+                });
+                VideoLibrary.Entry unrelated = new VideoLibrary.Entry(UUID.randomUUID().toString());
+                unrelated.name = "Other local copy"; unrelated.disk = unrelated.id + ".mp4";
+                Files.write(library.file(unrelated).toPath(), server.media);
+                assertTrue(otherScreen.saveCommitted(unrelated));
+                otherScreen.remove(unrelated);
+                assertNull(otherScreen.find(unrelated.id));
+                assertArrayEquals(server.media, Files.readAllBytes(library.file(copy).toPath()));
+                server.digestGate.countDown();
+                assertTrue("DELETE request did not start", server.deleteReached.await(10, TimeUnit.SECONDS));
+
+                // Ending the UI action does not cancel a DELETE already received
+                // by the server. Another screen must keep this copy until it ends.
+                current.set(false);
+                assertCopyProtected(() -> otherScreen.remove(copy));
+                assertCopyProtected(() -> otherScreen.forget(copy));
+                assertCopyProtected(() -> otherScreen.enqueue(original, copy));
+                server.deleteGate.countDown();
+                DownloadedServerDeletion.Result result = operation.get(10, TimeUnit.SECONDS);
+                assertEquals(1, result.deleted);
+                assertEquals(0, result.failed);
+                assertNull(server.failure);
+                assertArrayEquals(server.media, Files.readAllBytes(library.file(copy).toPath()));
+
+                VideoLibrary.RemoteDeletionLease old = library.protectRemoteDeletion(copy.id);
+                old.close();
+                try (VideoLibrary.RemoteDeletionLease next = otherScreen.protectRemoteDeletion(copy.id)) {
+                    old.close();
+                    assertCopyProtected(() -> library.remove(copy));
+                }
+                otherScreen.remove(copy);
+                assertNull(library.find(copy.id));
+            } finally {
+                current.set(false);
+                server.digestGate.countDown();
+                server.deleteGate.countDown();
+                worker.join(15000);
+                assertFalse("Cleanup worker did not release its copy", worker.isAlive());
+                if (library.find(copy.id) != null) library.remove(copy);
+            }
+        }
+    }
+
+    private interface LocalChange { void run() throws IOException; }
+
+    private static void assertCopyProtected(LocalChange change) throws IOException {
+        try {
+            change.run();
+            fail("Another screen changed a copy while its remote cleanup was pending");
+        } catch (IOException expected) {
+            assertTrue(expected.getMessage(), expected.getMessage().contains("正在核验"));
+        }
+    }
+
+    @Test @SdkSuppress(minSdkVersion = 29)
+    public void publicFileChangedToTextBeforeFirstAppPollIsFailedAndPreserved() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        VideoLibrary library = new VideoLibrary(context);
+        try (LocalServer server = new LocalServer()) {
+            String base = server.address();
+            try {
+                ServerVideos.Movie original = ServerVideos.list(base).get(0);
+                assertTrue(library.enqueue(original, null));
+                VideoLibrary.Entry pending = library.all().stream()
+                        .filter(e -> VideoLibrary.sameDownload(original, e)).findFirst().get();
+                File published = awaitSystemCompletionWithoutAppPoll(library, pending);
+                byte[] edited = server.media.clone();
+                edited[0] = '{';
+                writePublishedByte(published, 0, edited[0]);
+                assertEquals(VideoLibrary.TRANSFER, library.find(pending.id).state);
+                VideoLibrary.Transfer status = library.check(pending);
+                assertEquals(VideoLibrary.FAILED, status.state);
+                assertTrue(status.label, status.label.contains("保留"));
+                pending.state = status.state;
+                pending.error = status.label;
+                assertTrue(library.saveCommitted(pending));
+                assertNotNull(library.manager().getUriForDownloadedFile(pending.job));
+                assertArrayEquals(edited, Files.readAllBytes(published.toPath()));
+                assertEquals(0, DownloadedServerDeletion.plan(base, Collections.singletonList(original),
+                        Collections.singletonList(pending)).size());
+                assertTrue(server.digestValidators.isEmpty());
+                assertTrue(server.deletes.isEmpty());
+                assertFalse(server.removed);
+            } finally {
+                for (VideoLibrary.Entry e : library.all()) if (e.source.startsWith(base + "/")) library.remove(e);
+            }
+        }
+    }
+
+    private static File awaitSystemCompletionWithoutAppPoll(VideoLibrary library, VideoLibrary.Entry pending) {
+        AtomicReference<File> published = new AtomicReference<>();
+        await("DownloadManager did not finish while the app was inactive", 60, () -> {
+            try (Cursor row = library.manager().query(new DownloadManager.Query().setFilterById(pending.job))) {
+                assertNotNull(row);
+                assertTrue(row.moveToFirst());
+                int status = row.getInt(row.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+                assertNotEquals("System download failed", DownloadManager.STATUS_FAILED, status);
+                if (status != DownloadManager.STATUS_SUCCESSFUL) return false;
+                Uri location = Uri.parse(row.getString(row.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI)));
+                assertEquals("file", location.getScheme());
+                published.set(new File(location.getPath()));
+                return true;
+            }
+        });
+        assertEquals(VideoLibrary.TRANSFER, library.find(pending.id).state);
+        return published.get();
+    }
+
+    private static void writePublishedByte(File published, long offset, byte value) throws Exception {
+        try (android.os.ParcelFileDescriptor fd = android.os.ParcelFileDescriptor.open(
+                published, android.os.ParcelFileDescriptor.MODE_READ_WRITE)) {
+            assertEquals(1, android.system.Os.pwrite(fd.getFileDescriptor(), new byte[]{value}, 0, 1, offset));
+            android.system.Os.fsync(fd.getFileDescriptor());
         }
     }
 
@@ -541,6 +781,16 @@ public final class ServerDownloadTest {
                 assertEquals(VideoLibrary.READY, library.find(entry.id).state);
                 assertArrayEquals(server.media, Files.readAllBytes(copy.toPath()));
                 assertFalse(server.removed);
+                server.rejectDeletion = false;
+                for (int status : new int[]{202, 204}) {
+                    server.deleteStatus = status;
+                    DownloadedServerDeletion.Result unconfirmed = DownloadedServerDeletion.run(snapshot, library, () -> true);
+                    assertEquals("HTTP " + status + " must not confirm deletion", 1, unconfirmed.failed);
+                    assertEquals(0, unconfirmed.deleted);
+                    assertFalse(server.removed);
+                    assertEquals(VideoLibrary.READY, library.find(entry.id).state);
+                    assertArrayEquals(server.media, Files.readAllBytes(copy.toPath()));
+                }
             } finally {
                 library.remove(entry);
             }

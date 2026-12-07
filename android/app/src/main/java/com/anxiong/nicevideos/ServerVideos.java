@@ -188,7 +188,7 @@ final class ServerVideos {
             int status = c.getResponseCode();
             if (status == 412) throw new IOException("服务器同名视频已更新，已保留新版本和本机副本。");
             if (status == 428) throw new IOException("服务器要求有效的视频版本，已保留原片。");
-            if (status < 200 || status >= 300) throw new IOException("服务器返回 HTTP " + status);
+            if (status != 200) throw new IOException("服务器返回 HTTP " + status + "，未确认删除成功。");
             if (!"1".equals(c.getHeaderField("X-Nice-Video-Version")))
                 throw new IOException("服务器未返回版本删除凭据，无法确认删除结果，请刷新列表。");
             String deletedName = "", deletedVersion = "";
@@ -207,7 +207,7 @@ final class ServerVideos {
         } finally { c.disconnect(); }
     }
 
-    static void verifyVersion(String base, Movie movie) throws IOException {
+    static String verifiedContentDigest(String base, Movie movie) throws IOException {
         if (movie.direct || !safeName(movie.name) || !downloadEndpoint(base, movie.name).equals(movie.url))
             throw new IOException("影片不属于当前服务器。");
         String expected = versionHeader(movie.version);
@@ -215,14 +215,20 @@ final class ServerVideos {
         c.setInstanceFollowRedirects(false);
         c.setUseCaches(false);
         c.setConnectTimeout(8000);
-        c.setReadTimeout(15000);
+        c.setReadTimeout(300000);
         try {
             c.setRequestMethod("HEAD");
             c.setRequestProperty("If-Match", expected);
             c.setRequestProperty("Accept-Encoding", "identity");
+            c.setRequestProperty("X-Nice-Video-Verify", "sha256");
             if (c.getResponseCode() != 200 || !expected.equals(c.getHeaderField("ETag"))
-                    || !"1".equals(c.getHeaderField("X-Nice-Video-Version")))
+                    || !"1".equals(c.getHeaderField("X-Nice-Video-Version"))
+                    || c.getContentLengthLong() != movie.bytes || c.getHeaderField("Content-Range") != null)
                 throw new IOException("服务器版本已变化或不支持安全清理，已保留远端文件。");
+            String digest = c.getHeaderField("X-Nice-Video-SHA256");
+            if (!validVersion(digest))
+                throw new IOException("服务器未提供原版本的内容校验凭据，请更新视频服务后重试；远端文件已保留。");
+            return digest;
         } finally { c.disconnect(); }
     }
 

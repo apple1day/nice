@@ -25,7 +25,10 @@ extension ServerAddress {
 extension VideoStore {
     @MainActor
     func deleteServerVideo(_ video: Video, expectedServer: String? = nil, expectedGeneration: UUID? = nil,
-                           downloadedRecord: DownloadRecord? = nil, refreshAfterDeletion: Bool = true) async throws {
+                           downloadedRecord: DownloadRecord? = nil, refreshAfterDeletion: Bool = true,
+                           sendRequest: @MainActor (URLRequest) async throws -> (Data, URLResponse) = {
+                               try await URLSession.shared.data(for: $0)
+                           }) async throws {
         guard expectedServer == nil || expectedServer == server else {
             throw ClientError("服务器已切换，请重新确认删除。")
         }
@@ -42,7 +45,13 @@ extension VideoStore {
         let base = try ServerAddress.normalize(selectedServer)
         let request = try VideoVersionPolicy.deleteRequest(for: video, server: base)
         let preflight = try VideoVersionPolicy.deletionPreflightRequest(for: video, server: base)
-        let (_, preflightResponse) = try await URLSession.shared.data(for: preflight)
+        let lease = try downloadedRecord.map { try protectRemoteDeletionCopy($0) }
+        defer {
+            if let snapshot = downloadedRecord, let lease {
+                releaseRemoteDeletionCopy(snapshot.id, lease: lease)
+            }
+        }
+        let (_, preflightResponse) = try await sendRequest(preflight)
         try VideoVersionPolicy.validateDeletionPreflight(preflightResponse, request: preflight, video: video)
         try Task.checkCancellation()
         guard server == selectedServer, serverConnectionID == selectedGeneration else {
@@ -61,7 +70,7 @@ extension VideoStore {
             try verifyRemoteDeletionCopy(current)
         }
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await sendRequest(request)
         guard let http = response as? HTTPURLResponse, http.url == request.url else {
             throw ClientError("删除失败：服务器响应无效。")
         }

@@ -240,25 +240,36 @@ actor VideoFiles {
     func catalog(data: Data, base: URL) throws -> [CatalogEntry] {
         let videos = try JSONDecoder().decode(Envelope.self, from: data).videos
         var names = Set<String>()
-        return videos.compactMap { video in
-            guard names.insert(video.name).inserted else { return nil }
-            // Preserve legacy filenames/marks. Every versioned generation gets
-            // its own file so downloading a replacement never destroys an older
-            // local copy, even when the remote name and byte count are identical.
-            let key = base.absoluteString + "\n" + video.name + "\n" + String(video.size)
-                + (video.version.map { "\n" + $0 } ?? "")
-            var hex: [UInt8] = []
-            hex.reserveCapacity(16)
-            for byte in SHA256.hash(data: Data(key.utf8)).prefix(8) {
-                hex.append(Self.hexDigits[Int(byte >> 4)])
-                hex.append(Self.hexDigits[Int(byte & 0x0f)])
-            }
-            let prefix = String(decoding: hex, as: UTF8.self)
-            let basename = String((video.name as NSString).lastPathComponent.prefix(100))
-                .replacingOccurrences(of: "/", with: "_")
-            return CatalogEntry(video: video, filename: prefix + "_" + basename,
-                supported: video.supported && (video.version.map(VideoVersionPolicy.validVersion) ?? true), server: base.absoluteString)
+        var entries: [CatalogEntry] = []
+        entries.reserveCapacity(videos.count)
+        for video in videos {
+            guard names.insert(video.name).inserted else { continue }
+            let validVersion = video.version.map(VideoVersionPolicy.validVersion) ?? true
+            let filename = Self.catalogFilename(video: video, base: base)
+            let entry = CatalogEntry(video: video, filename: filename,
+                                     supported: video.supported && validVersion, server: base.absoluteString)
+            entries.append(entry)
         }
+        return entries
+    }
+
+    private static func catalogFilename(video: Video, base: URL) -> String {
+        // Preserve legacy filenames/marks. Every versioned generation gets
+        // its own file so downloading a replacement never destroys an older
+        // local copy, even when the remote name and byte count are identical.
+        var components: [String] = [base.absoluteString, video.name, String(video.size)]
+        if let version = video.version { components.append(version) }
+        let key = components.joined(separator: "\n")
+        var hex: [UInt8] = []
+        hex.reserveCapacity(16)
+        for byte in SHA256.hash(data: Data(key.utf8)).prefix(8) {
+            hex.append(Self.hexDigits[Int(byte >> 4)])
+            hex.append(Self.hexDigits[Int(byte & 0x0f)])
+        }
+        let prefix = String(decoding: hex, as: UTF8.self)
+        let basename = String((video.name as NSString).lastPathComponent.prefix(100))
+            .replacingOccurrences(of: "/", with: "_")
+        return prefix + "_" + basename
     }
 
     func scan() throws -> [LocalVideo] {

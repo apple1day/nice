@@ -24,6 +24,8 @@ class Element {
     this.style = {};
     this.value = '';
     this.textContent = '';
+    this.playCalls = 0;
+    this.paused = true;
   }
   set innerHTML(value) { this.html = value; this.children = []; this.queries.clear(); }
   get innerHTML() { return this.html || ''; }
@@ -34,8 +36,8 @@ class Element {
   }
   appendChild(child) { this.children.push(child); }
   scrollIntoView() {}
-  play() { return Promise.resolve(); }
-  pause() {}
+  play() { this.playCalls++; this.paused = false; return Promise.resolve(); }
+  pause() { this.paused = true; }
   removeAttribute(name) { delete this[name]; }
   load() {}
 }
@@ -214,6 +216,35 @@ const tests = [
     const count = page.server.calls.length;
     await page.toolbarDelete();
     assert.equal(page.server.calls.length, count);
+  }],
+  ['deleting a paused current video from its library card cannot start hidden playback', async () => {
+    const first = video('first.mp4', 'a');
+    const next = video('next.mp4', 'b');
+    const page = await app([first, next]);
+    page.play(0);
+    page.evaluate('switchTab("library")');
+    const player = page.elements.get('watchVideo');
+    const count = player.playCalls;
+    assert.ok(player.paused);
+    await page.cardDelete(0);
+    assert.equal(page.server.deleted.length, 1);
+    assert.equal(player.playCalls, count);
+    assert.ok(player.paused);
+    assert.equal(page.current(), null);
+  }],
+  ['switching to the library during a toolbar delete prevents background playback', async () => {
+    const first = video('first.mp4', 'a');
+    const next = video('next.mp4', 'b');
+    const page = await app([first, next]);
+    page.play(0);
+    const player = page.elements.get('watchVideo');
+    const count = player.playCalls;
+    page.server.beforeDelete = () => { page.evaluate('switchTab("library")'); };
+    await page.toolbarDelete();
+    assert.equal(page.server.deleted.length, 1);
+    assert.equal(player.playCalls, count);
+    assert.ok(player.paused);
+    assert.equal(page.current(), null);
   }]
 ];
 

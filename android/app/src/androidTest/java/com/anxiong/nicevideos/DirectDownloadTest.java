@@ -2,6 +2,7 @@ package com.anxiong.nicevideos;
 
 import android.app.Instrumentation;
 import android.content.Context;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
@@ -126,8 +127,9 @@ public final class DirectDownloadTest {
         String server = library.prefs.getString("server", null);
         library.prefs.edit().remove("server").commit();
         byte[] sample = read(instrumentation.getContext().getAssets().open("moving-sbs.mp4"));
+        byte[] rejected = "<html>Login required</html>".getBytes(StandardCharsets.UTF_8);
         try (Endpoint movie = new Endpoint(sample, "application/octet-stream");
-             Endpoint fake = new Endpoint("<html>Login required</html>".getBytes(StandardCharsets.UTF_8), "video/mp4");
+             Endpoint fake = new Endpoint(rejected, "video/mp4");
              ActivityScenario<MainActivity> scene = ActivityScenario.launch(MainActivity.class)) {
             try {
                 VideoLibrary.Entry ready = download(movie, library, scene);
@@ -142,7 +144,10 @@ public final class DirectDownloadTest {
                 assertNull(fake.failure); assertTrue(fake.served);
                 assertEquals(VideoLibrary.FAILED, failed.state);
                 assertTrue(failed.error, failed.error.contains("视频"));
-                assertNull(library.manager().getUriForDownloadedFile(failed.job));
+                assertTrue(failed.error, failed.error.contains("保留"));
+                Uri retained = library.manager().getUriForDownloadedFile(failed.job);
+                assertNotNull("Validation must not delete a public file", retained);
+                assertArrayEquals(rejected, read(app.getContentResolver().openInputStream(retained)));
             } finally {
                 for (VideoLibrary.Entry e : library.all()) {
                     if (movie.url.equals(e.source) || fake.url.equals(e.source)) library.remove(e);

@@ -40,6 +40,8 @@ final class VideoStore: NSObject, ObservableObject, URLSessionDownloadDelegate {
     private var queuedCompatibleCopy: PickedVideoFile?
     private var catalogs: [String: [Video]] = [:]
     private var active: [String: URLSessionDownloadTask] = [:]
+    // Protect the verified local copy across network suspension and page changes.
+    private var remoteDeletionLeases: [String: UUID] = [:]
     private var lastProgress: [String: Date] = [:]
     private var refreshTask: Task<Void, Never>?
     private var refreshID = UUID()
@@ -252,10 +254,13 @@ final class VideoStore: NSObject, ObservableObject, URLSessionDownloadDelegate {
         guard !restoring else { throw ClientError("正在恢复下载任务；本地播放不受影响。") }
         guard let disk = disk else { throw ClientError("本地存储不可用，无法开始下载。") }
         guard video.supportsOffline else { throw OfflineMediaPolicy.Failure.unsupported }
+        let id = video.storageID(server: base)
+        guard remoteDeletionLeases[id] == nil else {
+            throw ClientError("正在清理此视频的远程原片，请等操作结束后再重新下载。")
+        }
         try disk.recoverRemovals(records: records) { id in
             defaults.removeObject(forKey: "position." + id)
         }
-        let id = video.storageID(server: base)
         let existing = recordsByID[id]
         var retryingMissing = false
         if let existing = existing {
@@ -588,6 +593,27 @@ final class VideoStore: NSObject, ObservableObject, URLSessionDownloadDelegate {
         guard let disk else { throw ClientError("本地存储不可用，已保留服务器视频。") }
         try disk.verifyRemoteDeletionCopy(for: record)
     }
+
+    func protectRemoteDeletionCopy(_ snapshot: DownloadRecord) throws -> UUID {
+        guard remoteDeletionLeases[snapshot.id] == nil else {
+            throw ClientError("此视频正在清理远程原片，请等待当前操作完成。")
+        }
+        guard let current = recordsByID[snapshot.id], current.state == .complete,
+              current.taskToken == snapshot.taskToken, current.video == snapshot.video,
+              current.server == snapshot.server, current.publicFileName == snapshot.publicFileName,
+              current.remoteDeletionProof == snapshot.remoteDeletionProof else {
+            throw ClientError("下载记录已变化，已保留服务器视频。")
+        }
+        try verifyRemoteDeletionCopy(current)
+        let lease = UUID()
+        remoteDeletionLeases[snapshot.id] = lease
+        return lease
+    }
+
+    func releaseRemoteDeletionCopy(_ id: String, lease: UUID) {
+        guard remoteDeletionLeases[id] == lease else { return }
+        remoteDeletionLeases.removeValue(forKey: id)
+    }
 }
 
 extension VideoStore {
@@ -708,6 +734,9 @@ extension VideoStore {
         return outcome
     }
     private func deleteLocally(_ record: DownloadRecord, saving next: [DownloadRecord]) throws -> String? {
+        guard remoteDeletionLeases[record.id] == nil else {
+            throw ClientError("正在清理此视频的远程原片，本机副本已保护。请等操作结束后再删除。")
+        }
         guard !isPlaybackProtected(record.id) else {
             throw ClientError("此视频仍在播放，请先关闭播放器后重试。")
         }

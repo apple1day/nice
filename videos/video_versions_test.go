@@ -361,7 +361,155 @@ func TestCanceledVideoDeletionPreservesFile(t *testing.T) {
 			t.Fatal("cancellation ignored", err)
 		}
 		assertVideoContent(t, filepath.Join(root, "movie.mp4"), "old-video")
+		currentVersion := videoTestVersion(t, root, "movie.mp4")
+		if duringStage {
+			if currentVersion == version {
+				t.Fatal("restoration must not alias changed filesystem metadata to the old generation")
+			}
+			if response := requestVideo(t, http.MethodHead, "movie.mp4", version); response.Code != http.StatusPreconditionFailed {
+				t.Fatal("restoration unexpectedly reauthorized the old download generation", response.Code)
+			}
+		} else if currentVersion != version {
+			t.Fatal("cancellation before staging changed the untouched file generation")
+		}
 	}
+}
+
+func TestConditionalVideoContentProofIsOptionalAndComplete(t *testing.T) {
+	root := videoTestRoot(t)
+	version := writeVideoTestFile(t, root, "movie.mp4", "old-video")
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		response := requestVideo(t, method, "movie.mp4", version)
+		if response.Code != 200 || response.Header().Get("X-Nice-Video-SHA256") != "" {
+			t.Fatal("ordinary requests unexpectedly require a full content proof", method, response.Code, response.Header())
+		}
+	}
+	request := httptest.NewRequest(http.MethodHead, "/api/download/movie.mp4", nil)
+	request.Header.Set("If-Match", `"`+version+`"`)
+	request.Header.Set("X-Nice-Video-Verify", "sha256")
+	response := httptest.NewRecorder()
+	downloadVideo(response, request)
+	if response.Code != 200 || response.Header().Get("X-Nice-Video-SHA256") != imageDigest("old-video") ||
+		response.Header().Get("ETag") != `"`+version+`"` || response.Header().Get("X-Nice-Video-Version") != "1" ||
+		response.Header().Get("Content-Length") != "9" || response.Body.Len() != 0 {
+		t.Fatal("conditional full-file proof is incomplete", response.Code, response.Header(), response.Body)
+	}
+	assertVideoContent(t, filepath.Join(root, "movie.mp4"), "old-video")
+	if current := videoTestVersion(t, root, "movie.mp4"); current != version {
+		t.Fatal("read-only content proof changed the file generation")
+	}
+}
+
+func TestVideoContentProofRejectsAmbiguousRequests(t *testing.T) {
+	root := videoTestRoot(t)
+	version := writeVideoTestFile(t, root, "movie.mp4", "old-video")
+	valid := `"` + version + `"`
+	cases := []struct {
+		name, method, verify, match, rangeHeader, ifRange string
+		repeatVerify, repeatMatch                       bool
+		status                                          int
+	}{
+		{name: "missing-generation", method: "HEAD", verify: "sha256", status: 428},
+		{name: "stale-generation", method: "HEAD", verify: "sha256", match: `"` + strings.Repeat("0", 64) + `"`, status: 412},
+		{name: "wildcard", method: "HEAD", verify: "sha256", match: "*", status: 412},
+		{name: "get", method: "GET", verify: "sha256", match: valid, status: 400},
+		{name: "range", method: "HEAD", verify: "sha256", match: valid, rangeHeader: "bytes=0-3", status: 400},
+		{name: "if-range", method: "HEAD", verify: "sha256", match: valid, ifRange: valid, status: 400},
+		{name: "other-algorithm", method: "HEAD", verify: "sha512", match: valid, status: 400},
+		{name: "empty-algorithm", method: "HEAD", match: valid, status: 400},
+		{name: "repeated-algorithm", method: "HEAD", verify: "sha256", match: valid, repeatVerify: true, status: 400},
+		{name: "repeated-generation", method: "HEAD", verify: "sha256", match: valid, repeatMatch: true, status: 412},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(test.method, "/api/download/movie.mp4", nil)
+			request.Header.Set("X-Nice-Video-Verify", test.verify)
+			if test.match != "" {
+				request.Header.Set("If-Match", test.match)
+			}
+			if test.rangeHeader != "" {
+				request.Header.Set("Range", test.rangeHeader)
+			}
+			if test.ifRange != "" {
+				request.Header.Set("If-Range", test.ifRange)
+			}
+			if test.repeatVerify {
+				request.Header.Add("X-Nice-Video-Verify", test.verify)
+			}
+			if test.repeatMatch {
+				request.Header.Add("If-Match", test.match)
+			}
+			response := httptest.NewRecorder()
+			downloadVideo(response, request)
+			if response.Code != test.status || response.Header().Get("X-Nice-Video-SHA256") != "" {
+				t.Fatal(response.Code, response.Header(), response.Body)
+			}
+			assertVideoContent(t, filepath.Join(root, "movie.mp4"), "old-video")
+		})
+	}
+}
+
+func TestVideoContentProofRejectsRewritesAndPathReplacement(t *testing.T) {
+	for _, afterRead := range []bool{false, true} {
+		for _, replacePath := range []bool{false, true} {
+			name := map[bool]string{false: "before-read", true: "after-read"}[afterRead] + "/" +
+				map[bool]string{false: "in-place", true: "path-replacement"}[replacePath]
+			t.Run(name, func(t *testing.T) {
+				root := videoTestRoot(t)
+				version := writeVideoTestFile(t, root, "movie.mp4", "old-video")
+				file, before, err := openVersionedVideo(root, "movie.mp4")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer file.Close()
+				mutate := func() {
+					target := filepath.Join(root, "movie.mp4")
+					if replacePath {
+						target = filepath.Join(root, ".replacement")
+					}
+					if err := os.WriteFile(target, []byte("new-video"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chtimes(target, before.ModTime(), before.ModTime()); err != nil {
+						t.Fatal(err)
+					}
+					if replacePath {
+						if err := os.Rename(target, filepath.Join(root, "movie.mp4")); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				var hook func()
+				if afterRead {
+					hook = mutate
+				} else {
+					mutate()
+				}
+				digest, err := videoContentProof(context.Background(), root, "movie.mp4", file, before, version, hook)
+				if !errors.Is(err, errVideoChanged) || digest != "" {
+					t.Fatal("changed video received a content proof", digest, err)
+				}
+				assertVideoContent(t, filepath.Join(root, "movie.mp4"), "new-video")
+			})
+		}
+	}
+}
+
+func TestCanceledVideoContentProofCannotReturnDigest(t *testing.T) {
+	root := videoTestRoot(t)
+	version := writeVideoTestFile(t, root, "movie.mp4", "old-video")
+	file, before, err := openVersionedVideo(root, "movie.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	digest, err := videoContentProof(ctx, root, "movie.mp4", file, before, version, nil)
+	if !errors.Is(err, context.Canceled) || digest != "" {
+		t.Fatal("canceled verification returned a digest", digest, err)
+	}
+	assertVideoContent(t, filepath.Join(root, "movie.mp4"), "old-video")
 }
 
 func TestBrowserUploadPublishesNewGenerationWithoutMutatingOpenDownload(t *testing.T) {

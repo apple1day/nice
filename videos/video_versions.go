@@ -103,6 +103,16 @@ func serveVersionedVideoDownload(w http.ResponseWriter, r *http.Request, root st
 		writeJSONErr(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	verifyHeaders, verifyRequested := r.Header["X-Nice-Video-Verify"]
+	if verifyRequested && (len(verifyHeaders) != 1 || verifyHeaders[0] != "sha256" || r.Method != http.MethodHead ||
+		len(r.Header.Values("Range")) != 0 || len(r.Header.Values("If-Range")) != 0) {
+		writeJSONErr(w, "完整视频摘要仅支持不带 Range 的 HEAD sha256 核验", http.StatusBadRequest)
+		return
+	}
+	if verifyRequested && r.Header.Get("If-Match") == "" {
+		writeJSONErr(w, "核验视频内容需要明确的已下载版本", http.StatusPreconditionRequired)
+		return
+	}
 	name := strings.TrimPrefix(r.URL.Path, "/api/download/")
 	file, info, err := openVersionedVideo(root, name)
 	if err != nil {
@@ -126,6 +136,14 @@ func serveVersionedVideoDownload(w http.ResponseWriter, r *http.Request, root st
 			return
 		}
 	}
+	if verifyRequested {
+		digest, err := videoContentProof(r.Context(), root, name, file, info, version, nil)
+		if err != nil {
+			writeVideoVersionError(w, name, err)
+			return
+		}
+		w.Header().Set("X-Nice-Video-SHA256", digest)
+	}
 	w.Header().Set("Content-Type", contentTypeOf(name))
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 	w.Header().Set("Accept-Ranges", "bytes")
@@ -137,7 +155,42 @@ func serveVersionedVideoDownload(w http.ResponseWriter, r *http.Request, root st
 	http.ServeContent(w, r, name, info.ModTime(), file)
 }
 
-// Full content hashes are restricted to destructive actions. A generation check
+// The optional full-file proof is for clients whose public download directory
+// cannot prove provenance from a post-download stat alone. Ordinary listing,
+// GET and HEAD remain metadata-only. The hook permits deterministic race tests.
+func videoContentProof(ctx context.Context, root, name string, file *os.File, before fs.FileInfo,
+	expected string, afterDigest func()) (string, error) {
+	version, err := videoVersion(root, name, before)
+	if err != nil {
+		return "", err
+	}
+	if version != expected {
+		return "", errVideoChanged
+	}
+	digest, err := videoContentDigest(ctx, file, before)
+	if err != nil {
+		return "", err
+	}
+	if afterDigest != nil {
+		afterDigest()
+	}
+	after, err := file.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !sameVideoSnapshot(before, after) {
+		return "", errVideoChanged
+	}
+	if err := videoStillAtPath(root, name, before); err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return digest, nil
+}
+
+// Full content hashes are restricted to explicit cleanup verification. A generation check
 // brackets each read so a rewrite with a restored mtime cannot be authorized.
 func videoContentDigest(ctx context.Context, file *os.File, before fs.FileInfo) (string, error) {
 	if _, err := file.Seek(0, io.SeekStart); err != nil {

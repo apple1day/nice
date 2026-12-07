@@ -674,7 +674,8 @@ public final class MainActivity extends Activity {
         if (e.publicDownload && !VideoLibrary.TRANSFER.equals(e.state)) {
             menu.getMenu().add("从列表移除").setEnabled(!serverBatch.running()).setOnMenuItemClickListener(item -> {
                 if (serverBatch.running()) return true;
-                library.forget(e); missing.remove(e.id); refreshRows();
+                try { library.forget(e); missing.remove(e.id); refreshRows(); }
+                catch (IOException | RuntimeException ex) { toast(error(ex)); }
                 return true;
             });
             if (missing.contains(e.id)) { menu.show(); return; }
