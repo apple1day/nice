@@ -176,7 +176,7 @@ private func byteLabel(_ bytes: Int64) -> String {
     @ObservedObject var gate: GateState
     @State private var confirmDownload = false
     @State private var confirmRemote = false
-    @State private var remoteSelection = Set<String>()
+    @State private var remoteSelection: [VideoRemoteDeletionSnapshot] = []
     @State private var remoteImages: [StoredFile] = []
     @State private var remoteBase: URL?
     @State private var remoteConnection: UUID?
@@ -186,7 +186,7 @@ private func byteLabel(_ bytes: Int64) -> String {
     private var deletableImages: [StoredFile] {
         files.remoteDeletionPlan(for: files.catalog.filter(\.isImage))?.records ?? []
     }
-    private var downloadedCount: Int { catalog.downloadedCount + deletableImages.count }
+    private var downloadedCount: Int { store.downloadedVideoSnapshots.count + deletableImages.count }
 
     var body: some View {
         Button("一键下载全部视频和图片") { confirmDownload = true }
@@ -199,7 +199,7 @@ private func byteLabel(_ bytes: Int64) -> String {
             }
 
         Button(role: .destructive) {
-            remoteSelection = catalog.downloadedNames
+            remoteSelection = store.downloadedVideoSnapshots
             remoteImages = deletableImages
             remoteBase = try? store.server.base()
             remoteConnection = files.connectionID
@@ -215,18 +215,22 @@ private func byteLabel(_ bytes: Int64) -> String {
                 let base = remoteBase
                 let connection = remoteConnection
                 Task {
-                    await store.deleteDownloadedRemote(confirmedNames: confirmed,
+                    await store.deleteDownloadedRemote(confirmedVideos: confirmed,
                                                        confirmedImages: images, confirmedBase: base,
                                                        confirmedConnection: connection)
                 }
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将核验 \(remoteSelection.count) 个视频和 \(remoteImages.count) 张图片的本地副本，然后删除对应服务器源文件。本地副本保留；未下载或核验不通过的内容会跳过。服务器删除不可撤销。")
+            Text("将核验 \(remoteSelection.count) 个视频和 \(remoteImages.count) 张图片的下载版本及本地副本，再按原版本删除服务器源文件。旧版无版本凭据、同名新版本或本地核验不通过的内容会跳过。大视频核验可能需要数分钟。手机副本保留；服务器删除不可撤销。")
         }
 
         Text("待下载：视频 \(catalog.pendingCount) 个 · \(byteLabel(catalog.pendingBytes))；图片 \(files.pendingImageCount) 张 · \(byteLabel(files.pendingImageBytes))")
             .font(.footnote)
+        if catalog.downloadedCount > store.downloadedVideoSnapshots.count {
+            Text("部分旧视频缺少下载版本凭据，可继续本地播放；更新服务器并重新下载后才能清理远程视频。")
+                .font(.footnote)
+        }
     }
 }
 

@@ -15,6 +15,7 @@ final class VideoStore: NSObject, ObservableObject, URLSessionDownloadDelegate {
     static let sessionID = (Bundle.main.bundleIdentifier ?? "com.anxiong.nicevideos") + ".downloads.v1"
     @Published private(set) var server: String
     @Published private(set) var servers: [String]
+    private(set) var serverConnectionID = UUID()
     @Published private(set) var videos: [Video] = []
     @Published private(set) var records: [DownloadRecord] = [] {
         didSet { rebuildRecordCache() }
@@ -157,6 +158,7 @@ final class VideoStore: NSObject, ObservableObject, URLSessionDownloadDelegate {
         refreshID = UUID()
         loading = false
         server = ""
+        serverConnectionID = UUID()
         defaults.removeObject(forKey: "server")
         videos = []
         catalogNotice = nil
@@ -176,6 +178,7 @@ final class VideoStore: NSObject, ObservableObject, URLSessionDownloadDelegate {
             refreshTask?.cancel()
             refreshID = UUID()
             server = normalized
+            serverConnectionID = UUID()
             defaults.set(server, forKey: "server")
             videos = catalogs[server] ?? []
             catalogNotice = nil
@@ -272,9 +275,8 @@ final class VideoStore: NSObject, ObservableObject, URLSessionDownloadDelegate {
         guard !isPlaybackProtected(id) else {
             throw ClientError("请先关闭正在播放的视频，再重新下载。")
         }
-        var request = URLRequest(url: try ServerAddress.endpoint(video.downloadUrl, on: base))
+        var request = try VideoVersionPolicy.downloadRequest(for: video, server: base)
         request.allowsCellularAccess = defaults.bool(forKey: "allowCellular")
-        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         var record = DownloadRecord(video: video, server: base)
         record.publicFileName = existing?.publicFileName
         record.publicFileName = try disk.availableFileName(for: record, among: records)
@@ -547,7 +549,7 @@ final class VideoStore: NSObject, ObservableObject, URLSessionDownloadDelegate {
                 next[index] = record
                 try disk.saveRecords(next)
             }
-            try disk.finish(temp: location, response: downloadTask.response, record: record)
+            next[index].remoteDeletionProof = try disk.finish(temp: location, response: downloadTask.response, record: record)
             next[index].state = .complete
             next[index].message = nil
             next[index].retryingMissingDownload = nil
@@ -576,6 +578,11 @@ final class VideoStore: NSObject, ObservableObject, URLSessionDownloadDelegate {
         let completion = backgroundCompletion
         backgroundCompletion = nil
         completion?()
+    }
+
+    func verifyRemoteDeletionCopy(_ record: DownloadRecord) throws {
+        guard let disk else { throw ClientError("本地存储不可用，已保留服务器视频。") }
+        try disk.verifyRemoteDeletionCopy(for: record)
     }
 }
 

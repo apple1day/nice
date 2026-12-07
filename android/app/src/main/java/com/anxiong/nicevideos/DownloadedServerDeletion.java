@@ -16,7 +16,7 @@ import java.util.function.BooleanSupplier;
 final class DownloadedServerDeletion {
     private static final class Candidate {
         final ServerVideos.Movie movie;
-        final String id, disk, publicUri;
+        final String id, disk, publicUri, localIdentity;
         final boolean publicDownload, restoredPrivate;
         final long job;
 
@@ -26,6 +26,7 @@ final class DownloadedServerDeletion {
             job = record.job;
             disk = record.disk;
             publicUri = record.publicUri;
+            localIdentity = record.localIdentity;
             publicDownload = record.publicDownload;
             restoredPrivate = record.restoredPrivate;
         }
@@ -33,7 +34,7 @@ final class DownloadedServerDeletion {
         boolean sameAttempt(VideoLibrary.Entry record) {
             return matches(movie, record) && record.job == job && record.disk.equals(disk)
                     && record.publicUri.equals(publicUri) && record.publicDownload == publicDownload
-                    && record.restoredPrivate == restoredPrivate;
+                    && record.restoredPrivate == restoredPrivate && record.localIdentity.equals(localIdentity);
         }
     }
 
@@ -55,9 +56,10 @@ final class DownloadedServerDeletion {
     }
 
     private static boolean matches(ServerVideos.Movie movie, VideoLibrary.Entry record) {
-        return movie != null && !movie.direct && movie.supportsOffline()
+        return movie != null && !movie.direct && movie.supportsOffline() && movie.hasVersion()
                 && DownloadedVideoDeletion.eligible(record) && !record.direct
-                && movie.url.equals(record.source) && movie.name.equals(record.name) && movie.bytes == record.bytes;
+                && !record.localIdentity.isEmpty() && VideoLibrary.sameDownload(movie, record)
+                && movie.name.equals(record.name);
     }
 
     // Computing the button state is metadata-only. Open files only after the user starts a batch.
@@ -86,8 +88,10 @@ final class DownloadedServerDeletion {
             if (!item.sameAttempt(current) || !library.atRecordedLocation(current)) return false;
             try (ParcelFileDescriptor fd = library.openMovie(current)) {
                 return OsConstants.S_ISREG(Os.fstat(fd.getFileDescriptor()).st_mode)
+                        && item.localIdentity.equals(VideoLibrary.localIdentity(fd))
                         && fd.getStatSize() == item.movie.bytes
                         && !VideoLibrary.invalidVideoPayload(fd, item.movie.contentType)
+                        && item.localIdentity.equals(VideoLibrary.localIdentity(fd))
                         && item.sameAttempt(library.find(item.id));
             }
         } catch (IOException | ErrnoException | RuntimeException ex) {
@@ -122,12 +126,22 @@ final class DownloadedServerDeletion {
             }
             ServerVideos.Movie remote = currentCatalog.get(item.movie.url);
             if (remote == null || !remote.supportsOffline() || remote.bytes != item.movie.bytes
-                    || !hasLocalCopy(library, item) || !active(stillCurrent)) {
+                    || !item.movie.version.equals(remote.version)
+                    || !active(stillCurrent)) {
                 result.skipped++;
                 continue;
             }
             try {
-                ServerVideos.delete(plan.server, remote);
+                // This also rejects a server rolled back to an implementation that
+                // ignores If-Match. Reopen the local file after this network wait.
+                ServerVideos.verifyVersion(plan.server, item.movie);
+                if (!hasLocalCopy(library, item) || !active(stillCurrent)) {
+                    result.skipped++;
+                    continue;
+                }
+                // Never exchange the confirmed/downloaded version for a freshly listed one.
+                // If the file changes after the list request, If-Match still rejects it.
+                ServerVideos.delete(plan.server, item.movie);
                 result.deleted++;
             } catch (IOException | RuntimeException ex) {
                 result.failed++;

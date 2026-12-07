@@ -39,6 +39,13 @@ jobs:
         run: bash ios/check-player-teardown.sh
       - name: Test local playlist order and swipe directions
         run: bash ios/check-playlist.sh
+      - name: Verify download versions and conditional remote deletion
+        run: |
+          if ! bash ios/test.sh video-version > ios/video-version-tests.log 2>&1; then
+            tail -n 120 ios/video-version-tests.log
+            exit 1
+          fi
+          tail -n 30 ios/video-version-tests.log
       - name: Verify offline 8K conversion, moving stereo pictures, replay and seeks
         id: vr_motion
         run: |
@@ -72,6 +79,7 @@ jobs:
             ios/Podfile.lock
             ios/xcode-tests.log
             ios/vr-motion.log
+            ios/video-version-tests.log
 
   iphone:
     name: Build iPhone IPA

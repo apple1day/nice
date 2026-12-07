@@ -22,7 +22,7 @@ final class ServerVideos {
             "mp4", "m4v", "mov", "mkv", "avi", "webm", "ogg", "flv", "wmv", "ts"));
 
     static final class Movie {
-        final String name, url, contentType;
+        final String name, url, contentType, version;
         final long bytes;
         final boolean direct;
         Movie(String name, long bytes, String url) { this(name, bytes, url, false); }
@@ -30,9 +30,14 @@ final class ServerVideos {
             this(name, bytes, url, direct, "");
         }
         Movie(String name, long bytes, String url, boolean direct, String contentType) {
+            this(name, bytes, url, direct, contentType, "");
+        }
+        Movie(String name, long bytes, String url, boolean direct, String contentType, String version) {
             this.name = name; this.bytes = bytes; this.url = url; this.direct = direct;
             this.contentType = contentType;
+            this.version = !direct && validVersion(version) ? version : "";
         }
+        boolean hasVersion() { return validVersion(version); }
         boolean supportsOffline() {
             if (direct) return true; // Direct links are probed after download, including extensionless URLs.
             int dot = name.lastIndexOf('.');
@@ -41,6 +46,15 @@ final class ServerVideos {
                     && !mime.startsWith("text/") && !mime.contains("json") && !mime.contains("mpegurl")
                     && !mime.contains("dash+xml") && !mime.contains("xhtml");
         }
+    }
+
+    static boolean validVersion(String version) {
+        return version != null && version.matches("[0-9a-f]{64}");
+    }
+
+    static String versionHeader(String version) throws IOException {
+        if (!validVersion(version)) throw new IOException("没有可核验的视频版本，请更新服务器并重新下载后再清理。");
+        return "\"" + version + "\"";
     }
 
     static Movie direct(String raw, String suggestedName) throws IOException {
@@ -125,7 +139,7 @@ final class ServerVideos {
                     found = true;
                     reader.beginArray();
                     while (reader.hasNext()) {
-                        String name = "", contentType = "", downloadPath = null;
+                        String name = "", contentType = "", downloadPath = null, version = "";
                         long size = -1;
                         reader.beginObject();
                         while (reader.hasNext()) {
@@ -134,6 +148,10 @@ final class ServerVideos {
                                 case "size": size = reader.nextLong(); break;
                                 case "contentType": contentType = reader.nextString(); break;
                                 case "downloadUrl": downloadPath = reader.nextString(); break;
+                                case "version":
+                                    if (reader.peek() == android.util.JsonToken.STRING) version = reader.nextString();
+                                    else reader.skipValue();
+                                    break;
                                 default: reader.skipValue();
                             }
                         }
@@ -142,7 +160,7 @@ final class ServerVideos {
                         if (!names.add(name)) throw new IOException("服务器返回重复文件名，请检查影片列表。");
                         if (downloadPath != null && !validDownloadPath(downloadPath, name))
                             throw new IOException("服务器返回的下载地址与影片名称不符：" + name);
-                        movies.add(new Movie(name, size, downloadEndpoint(base, name), false, contentType));
+                        movies.add(new Movie(name, size, downloadEndpoint(base, name), false, contentType, version));
                     }
                     reader.endArray();
                 }
@@ -156,17 +174,55 @@ final class ServerVideos {
     static void delete(String base, Movie movie) throws IOException {
         if (movie.direct || !safeName(movie.name) || !downloadEndpoint(base, movie.name).equals(movie.url))
             throw new IOException("影片不属于当前服务器。");
+        String expectedVersion = versionHeader(movie.version);
         URL url = new URL(Uri.parse(base).buildUpon().appendPath("api").appendPath("videos")
                 .appendPath(movie.name).build().toString());
         HttpURLConnection c = (HttpURLConnection) url.openConnection();
         c.setInstanceFollowRedirects(false);
         c.setUseCaches(false);
         c.setConnectTimeout(8000);
-        c.setReadTimeout(15000);
+        c.setReadTimeout(300000);
         try {
             c.setRequestMethod("DELETE");
+            c.setRequestProperty("If-Match", expectedVersion);
             int status = c.getResponseCode();
+            if (status == 412) throw new IOException("服务器同名视频已更新，已保留新版本和本机副本。");
+            if (status == 428) throw new IOException("服务器要求有效的视频版本，已保留原片。");
             if (status < 200 || status >= 300) throw new IOException("服务器返回 HTTP " + status);
+            if (!"1".equals(c.getHeaderField("X-Nice-Video-Version")))
+                throw new IOException("服务器未返回版本删除凭据，无法确认删除结果，请刷新列表。");
+            String deletedName = "", deletedVersion = "";
+            try (JsonReader reader = new JsonReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
+                reader.beginObject();
+                while (reader.hasNext()) {
+                    String key = reader.nextName();
+                    if ("deleted".equals(key) && reader.peek() == android.util.JsonToken.STRING) deletedName = reader.nextString();
+                    else if ("version".equals(key) && reader.peek() == android.util.JsonToken.STRING) deletedVersion = reader.nextString();
+                    else reader.skipValue();
+                }
+                reader.endObject();
+            }
+            if (!movie.name.equals(deletedName) || !movie.version.equals(deletedVersion))
+                throw new IOException("删除回执与原下载版本不符，无法确认删除结果，请刷新列表。");
+        } finally { c.disconnect(); }
+    }
+
+    static void verifyVersion(String base, Movie movie) throws IOException {
+        if (movie.direct || !safeName(movie.name) || !downloadEndpoint(base, movie.name).equals(movie.url))
+            throw new IOException("影片不属于当前服务器。");
+        String expected = versionHeader(movie.version);
+        HttpURLConnection c = (HttpURLConnection) new URL(movie.url).openConnection();
+        c.setInstanceFollowRedirects(false);
+        c.setUseCaches(false);
+        c.setConnectTimeout(8000);
+        c.setReadTimeout(15000);
+        try {
+            c.setRequestMethod("HEAD");
+            c.setRequestProperty("If-Match", expected);
+            c.setRequestProperty("Accept-Encoding", "identity");
+            if (c.getResponseCode() != 200 || !expected.equals(c.getHeaderField("ETag"))
+                    || !"1".equals(c.getHeaderField("X-Nice-Video-Version")))
+                throw new IOException("服务器版本已变化或不支持安全清理，已保留远端文件。");
         } finally { c.disconnect(); }
     }
 

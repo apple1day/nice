@@ -7,13 +7,25 @@ private struct BatchCheckFailure: LocalizedError {
 }
 
 private actor StubMediaTransport: MediaTransport {
-    private struct Reply { let status: Int; let body: Data; let type: String }
+    private struct Reply {
+        let status: Int
+        let body: Data
+        let type: String
+        let version: String?
+        init(status: Int, body: Data, type: String, version: String? = nil) {
+            self.status = status; self.body = body; self.type = type; self.version = version
+        }
+    }
     private var replies: [String: Reply] = [:]
     private var downloads: [String: Reply] = [:]
     private(set) var dataRequests: [URLRequest] = []
     private(set) var downloadRequests: [URLRequest] = []
     private var nextDownload: ((URLRequest) async -> Void)?
+    private var nextHead: (() async -> Void)?
     private var omitImageETag = false
+    private var omitVideoETag = false
+    private var omitVideoCapability = false
+    private var videoETagOverride: String?
 
     func configure(base: URL, videos: [Video], files: [LibraryFile], videoStatus: Int = 200, fileStatus: Int = 200) throws {
         replies[base.appendingPathComponent("api/videos").absoluteString] = Reply(status: videoStatus,
@@ -22,7 +34,7 @@ private actor StubMediaTransport: MediaTransport {
             body: try JSONEncoder().encode(["files": files]), type: "application/json")
         for video in videos {
             let url = URL(string: video.downloadUrl, relativeTo: base)!.absoluteURL
-            downloads[url.absoluteString] = Reply(status: 200, body: Data(repeating: 0x80, count: Int(video.size)), type: video.contentType)
+            downloads[url.absoluteString] = Reply(status: 200, body: Data(repeating: 0x80, count: Int(video.size)), type: video.contentType, version: video.version)
         }
         for file in files {
             let url = try FilePolicy.downloadURL(file, server: base)
@@ -32,7 +44,7 @@ private actor StubMediaTransport: MediaTransport {
 
     func failDownload(_ url: URL) {
         let old = downloads[url.absoluteString]!
-        downloads[url.absoluteString] = Reply(status: 500, body: old.body, type: old.type)
+        downloads[url.absoluteString] = Reply(status: 500, body: old.body, type: old.type, version: old.version)
     }
 
     func rejectDelete(_ url: URL, status: Int) {
@@ -40,18 +52,38 @@ private actor StubMediaTransport: MediaTransport {
     }
 
     func omitImageVersions(_ omit: Bool) { omitImageETag = omit }
+    func omitVideoVersions(_ omit: Bool) { omitVideoETag = omit }
+    func omitVideoCapabilities(_ omit: Bool) { omitVideoCapability = omit }
+    func overrideVideoVersion(_ version: String?) { videoETagOverride = version }
 
     func observeNextDownload(_ observer: @escaping (URLRequest) async -> Void) { nextDownload = observer }
+    func observeNextHead(_ observer: @escaping () async -> Void) { nextHead = observer }
 
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         dataRequests.append(request)
+        if request.httpMethod == "HEAD", let observer = nextHead {
+            nextHead = nil
+            await observer()
+        }
         let url = request.url!
         let reply: Reply
         if request.httpMethod == "DELETE" {
-            let success = url.path.hasPrefix("/api/files/")
-                ? Reply(status: 200, body: try JSONEncoder().encode(["deleted": url.lastPathComponent]), type: "application/json")
-                : Reply(status: 204, body: Data(), type: "application/json")
+            var status = 200
+            var currentVersion: String?
+            var body = ["deleted": url.lastPathComponent]
+            if url.path.hasPrefix("/api/videos/") {
+                var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+                parts.path = "/api/download/" + url.lastPathComponent
+                currentVersion = downloads[parts.url!.absoluteString]?.version
+                if request.value(forHTTPHeaderField: "If-Match") == nil { status = 428 }
+                else if currentVersion.map({ "\"" + $0 + "\"" }) != request.value(forHTTPHeaderField: "If-Match") { status = 412 }
+                body["version"] = currentVersion
+            }
+            let success = Reply(status: status, body: try JSONEncoder().encode(body), type: "application/json", version: currentVersion)
             reply = replies["DELETE " + url.absoluteString] ?? success
+        } else if request.httpMethod == "HEAD", let current = downloads[url.absoluteString] {
+            let status = current.version.map({ "\"" + $0 + "\"" }) == request.value(forHTTPHeaderField: "If-Match") ? 200 : 412
+            reply = Reply(status: status, body: Data(), type: current.type, version: current.version)
         } else {
             reply = replies[url.absoluteString] ?? Reply(status: 404, body: Data(), type: "text/plain")
         }
@@ -78,6 +110,10 @@ private actor StubMediaTransport: MediaTransport {
         var headers = ["Content-Type": reply.type, "Content-Length": String(reply.body.count)]
         if reply.type.hasPrefix("image/"), !omitImageETag {
             headers["ETag"] = "\"" + SHA256.hash(data: reply.body).map { String(format: "%02x", $0) }.joined() + "\""
+        }
+        if let version = reply.version {
+            if !omitVideoETag { headers["ETag"] = "\"" + (videoETagOverride ?? version) + "\"" }
+            if !omitVideoCapability { headers["X-Nice-Video-Version"] = "1" }
         }
         return HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: nil, headerFields: headers)!
     }
@@ -150,7 +186,7 @@ struct MediaBatchChecks {
         SHA256.hash(data: Data(repeating: 0x81, count: size)).map { String(format: "%02x", $0) }.joined()
     }
 
-    private static let video = Video(name: "clip.mp4", size: 24, contentType: "video/mp4", downloadUrl: "/api/download/clip.mp4")
+    private static let video = Video(name: "clip.mp4", size: 24, contentType: "video/mp4", downloadUrl: "/api/download/clip.mp4", version: String(repeating: "a", count: 64))
     private static let image = LibraryFile(name: "猫 #?%图.png", size: 18, contentType: "image/png",
         downloadUrl: route("/api/file-download/", "猫 #?%图.png"), kind: "image", version: version(18))
     private static let secondImage = LibraryFile(name: "second.jpg", size: 12, contentType: "image/jpeg",
@@ -171,6 +207,9 @@ struct MediaBatchChecks {
         try await checkOldServerAndAddressChange()
         try await checkFilesPageInterfaces()
         try await checkVersionedAndLegacyFiles()
+        try await checkVersionedVideoSafety()
+        try await checkStaleVideoConfirmations()
+        try await checkVideoConfirmationDuringPreflight()
         try await checkDeferredRefreshAfterSingleCancel()
         print("MediaBatchChecks passed")
     }
@@ -192,7 +231,7 @@ struct MediaBatchChecks {
                    "successful batch releases both gates and updates counts")
         let snapshots = store.fileLibrary.downloadedImages
         let localVideo = store.library.items[0]
-        await store.deleteDownloadedRemote(confirmedNames: store.catalog.downloadedNames,
+        await store.deleteDownloadedRemote(confirmedVideos: store.downloadedVideoSnapshots,
             confirmedImages: snapshots, confirmedBase: fixture.base, confirmedConnection: fixture.store.fileLibrary.connectionID)
         let deletes = await fixture.transport.deletes()
         try expect(deletes.count == 2 && deletes[0].url!.path == "/api/videos/clip.mp4"
@@ -200,6 +239,9 @@ struct MediaBatchChecks {
                    "confirmed batch deletes remote video and downloaded image")
         try expect(deletes[1].httpBody == nil && deletes[1].value(forHTTPHeaderField: "If-Match") == "\"" + image.version! + "\"",
                    "image deletion uses the verified version as a strong If-Match condition")
+        try expect(deletes[0].value(forHTTPHeaderField: "If-Match") == "\"" + video.version! + "\""
+                   && requests[0].value(forHTTPHeaderField: "If-Match") == "\"" + video.version! + "\"",
+                   "video download and deletion are both bound to the installed version")
         try expect(requests[1].value(forHTTPHeaderField: "If-Match") == "\"" + image.version! + "\"",
                    "image download is bound to the catalog version")
         try expect(FileManager.default.fileExists(atPath: localVideo.url.path), "remote deletion keeps local video")
@@ -263,7 +305,7 @@ struct MediaBatchChecks {
         let originalPlan = fixture.store.fileLibrary.remoteDeletionPlan(for: [image])!
         let deletionURL = URL(string: route("/api/files/", image.name), relativeTo: fixture.base)!.absoluteURL
         await fixture.transport.rejectDelete(deletionURL, status: 412)
-        await fixture.store.deleteDownloadedRemote(confirmedNames: [], confirmedImages: [record], confirmedBase: fixture.base, confirmedConnection: fixture.store.fileLibrary.connectionID)
+        await fixture.store.deleteDownloadedRemote(confirmedVideos: [], confirmedImages: [record], confirmedBase: fixture.base, confirmedConnection: fixture.store.fileLibrary.connectionID)
         try expect(fixture.store.fileLibrary.catalog.contains(image) && fixture.store.fileLibrary.local.contains(record),
                    "server checksum rejection keeps both catalogs and local image")
         try expect(fixture.store.activity.message.contains("图片已变化"), "checksum rejection is explained")
@@ -274,23 +316,23 @@ struct MediaBatchChecks {
                    "changing the shared server immediately invalidates image catalog")
         try await fixture.transport.configure(base: otherBase, videos: [], files: [image])
         await fixture.store.refresh()
-        await fixture.store.deleteDownloadedRemote(confirmedNames: [], confirmedImages: [record], confirmedBase: fixture.base, confirmedConnection: fixture.store.fileLibrary.connectionID)
-        await fixture.store.deleteDownloadedRemote(confirmedNames: [], confirmedImages: [record], confirmedBase: otherBase, confirmedConnection: fixture.store.fileLibrary.connectionID)
-        await fixture.store.deleteDownloadedRemote(confirmedNames: [], confirmedImages: [record], confirmedBase: nil, confirmedConnection: fixture.store.fileLibrary.connectionID)
+        await fixture.store.deleteDownloadedRemote(confirmedVideos: [], confirmedImages: [record], confirmedBase: fixture.base, confirmedConnection: fixture.store.fileLibrary.connectionID)
+        await fixture.store.deleteDownloadedRemote(confirmedVideos: [], confirmedImages: [record], confirmedBase: otherBase, confirmedConnection: fixture.store.fileLibrary.connectionID)
+        await fixture.store.deleteDownloadedRemote(confirmedVideos: [], confirmedImages: [record], confirmedBase: nil, confirmedConnection: fixture.store.fileLibrary.connectionID)
         try expect(await fixture.transport.deletes().count == previousDeletes,
                    "old-server, undownloaded-current-server and missing confirmation snapshots never issue DELETE")
 
         fixture.store.server.address = fixture.base.absoluteString
         await fixture.store.refresh()
-        await fixture.store.deleteDownloadedRemote(confirmedNames: [], confirmedImages: [record], confirmedBase: fixture.base,
+        await fixture.store.deleteDownloadedRemote(confirmedVideos: [], confirmedImages: [record], confirmedBase: fixture.base,
             confirmedConnection: originalConnection)
         await fixture.store.fileLibrary.deleteRemote(originalPlan)
-        await fixture.store.deleteDownloadedRemote(confirmedNames: [], confirmedImages: [record], confirmedBase: fixture.base)
+        await fixture.store.deleteDownloadedRemote(confirmedVideos: [], confirmedImages: [record], confirmedBase: fixture.base)
         try expect(await fixture.transport.deletes().count == previousDeletes,
                    "A-to-B-to-A invalidates combined and files-page confirmations, and missing connection is rejected")
         let path = try await fixture.storage.localURL(record)
         try FileManager.default.removeItem(at: path)
-        await fixture.store.deleteDownloadedRemote(confirmedNames: [], confirmedImages: [record], confirmedBase: fixture.base, confirmedConnection: fixture.store.fileLibrary.connectionID)
+        await fixture.store.deleteDownloadedRemote(confirmedVideos: [], confirmedImages: [record], confirmedBase: fixture.base, confirmedConnection: fixture.store.fileLibrary.connectionID)
         try expect(await fixture.transport.deletes().count == previousDeletes,
                    "a missing local image cannot authorize a remote deletion")
         try expect(fixture.store.fileLibrary.local.isEmpty, "failed local verification reconciles missing image records")
@@ -299,7 +341,8 @@ struct MediaBatchChecks {
     private static func checkOldServerAndAddressChange() async throws {
         let old = try BatchFixture()
         defer { old.cleanup() }
-        try await old.load(videos: [video], files: [], fileStatus: 404)
+        let legacyVideo = Video(name: video.name, size: video.size, contentType: video.contentType, downloadUrl: video.downloadUrl)
+        try await old.load(videos: [legacyVideo], files: [], fileStatus: 404)
         await old.store.downloadAll()
         try expect(old.store.library.items.count == 1 && !old.store.fileLibrary.catalogReady,
                    "old servers keep video download available while reporting image API absence")
@@ -398,10 +441,159 @@ struct MediaBatchChecks {
         _ = try await legacy.store.fileLibrary.imageURL(record)
         try expect(legacy.store.fileLibrary.remoteDeletionPlan(for: [old]) == nil,
                    "legacy unversioned copies remain readable but cannot authorize files-page remote deletion")
-        await legacy.store.deleteDownloadedRemote(confirmedNames: [], confirmedImages: [record], confirmedBase: legacy.base,
+        await legacy.store.deleteDownloadedRemote(confirmedVideos: [], confirmedImages: [record], confirmedBase: legacy.base,
             confirmedConnection: legacy.store.fileLibrary.connectionID)
         try expect(await legacy.transport.deletes().isEmpty,
                    "combined remote deletion also refuses unversioned copies until redownloaded")
+    }
+
+    private static func checkVersionedVideoSafety() async throws {
+        let fixture = try BatchFixture()
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        try await fixture.load(videos: [video], files: [])
+        await fixture.transport.omitVideoVersions(true)
+        await store.downloadAll()
+        try expect(store.library.items.isEmpty && store.catalog.pendingCount == 1 && store.activity.message.contains("视频下载版本"),
+                   "a versioned catalog without a response ETag never creates a completed video or receipt")
+        await fixture.transport.omitVideoVersions(false)
+        await fixture.transport.overrideVideoVersion(String(repeating: "b", count: 64))
+        await store.downloadAll()
+        try expect(store.library.items.isEmpty && store.downloadedVideoSnapshots.isEmpty,
+                   "same-sized response with another ETag cannot inherit the catalog version")
+        await fixture.transport.overrideVideoVersion(nil)
+        await fixture.transport.omitVideoCapabilities(true)
+        await store.downloadAll()
+        try expect(store.library.items.isEmpty, "a server that omits the video-version capability cannot create a cleanup receipt")
+        await fixture.transport.omitVideoCapabilities(false)
+        await store.downloadAll()
+        try expect(store.downloadedVideoSnapshots.count == 1 && store.catalog.pendingCount == 0,
+                   "matching ETag creates one verifiable completed video")
+        let entry = store.catalog.entries[0]
+        let local = store.library.items[0]
+        let restarted = VideoFiles(folder: fixture.root.appendingPathComponent("Downloads"))
+        try expect(try await restarted.existing(entry) == local,
+                   "download version and exact installation identity survive a storage restart")
+        let snapshots = store.downloadedVideoSnapshots
+        await fixture.transport.omitVideoCapabilities(true)
+        await store.deleteDownloadedRemote(confirmedVideos: snapshots, confirmedBase: fixture.base,
+                                           confirmedConnection: store.fileLibrary.connectionID)
+        try expect(await fixture.transport.deletes().isEmpty && store.activity.message.contains("未发送删除请求"),
+                   "a downgraded server cannot receive DELETE even when an older verified receipt exists")
+        await fixture.transport.omitVideoCapabilities(false)
+        let deleteURL = fixture.base.appendingPathComponent("api/videos/clip.mp4")
+        await fixture.transport.rejectDelete(deleteURL, status: 412)
+        await store.deleteDownloadedRemote(confirmedVideos: snapshots, confirmedBase: fixture.base,
+                                           confirmedConnection: store.fileLibrary.connectionID)
+        try expect(await fixture.transport.deletes().count == 1 && store.catalog.entries.count == 1
+                   && store.activity.message.contains("服务器视频已变化"),
+                   "a replacement after successful HEAD is still rejected by conditional DELETE without retry")
+        await fixture.transport.rejectDelete(deleteURL, status: 200)
+        await store.deleteDownloadedRemote(confirmedVideos: snapshots, confirmedBase: fixture.base,
+                                           confirmedConnection: store.fileLibrary.connectionID)
+        try expect(await fixture.transport.deletes().count == 2 && store.catalog.entries.count == 1
+                   && store.activity.message.contains("服务器未确认删除视频"),
+                   "a success status without the exact version receipt is not reported as successful deletion")
+
+        let legacy = try BatchFixture()
+        defer { legacy.cleanup() }
+        let oldVideo = Video(name: video.name, size: video.size, contentType: video.contentType, downloadUrl: video.downloadUrl)
+        try await legacy.load(videos: [oldVideo], files: [])
+        await legacy.store.downloadAll()
+        let oldLocal = legacy.store.library.items[0]
+        _ = try await legacy.store.playbackURL(oldLocal)
+        try expect(legacy.store.catalog.downloadedCount == 1 && legacy.store.downloadedVideoSnapshots.isEmpty,
+                   "legacy downloads remain playable without receiving invented version evidence")
+        await legacy.store.deleteDownloadedRemote(confirmedVideos: legacy.store.downloadedVideoSnapshots,
+            confirmedBase: legacy.base, confirmedConnection: legacy.store.fileLibrary.connectionID)
+        try expect(await legacy.transport.deletes().isEmpty, "legacy videos never issue unconditional DELETE")
+        try await legacy.load(videos: [video], files: [])
+        try expect(legacy.store.catalog.pendingCount == 1 && legacy.store.library.items == [oldLocal],
+                   "a versioned catalog does not relabel a legacy same-name same-size local video")
+        await legacy.store.downloadAll()
+        try expect(legacy.store.downloadedVideoSnapshots.count == 1
+                   && legacy.store.library.items[0].identity != oldLocal.identity,
+                   "an explicit new download is required to establish version evidence")
+    }
+
+    private static func checkStaleVideoConfirmations() async throws {
+        let fixture = try BatchFixture()
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        try await fixture.load(videos: [video], files: [])
+        await store.downloadAll()
+        let original = store.downloadedVideoSnapshots
+        let connection = store.fileLibrary.connectionID
+        let replacement = Video(name: video.name, size: video.size, contentType: video.contentType,
+                                downloadUrl: video.downloadUrl, version: String(repeating: "b", count: 64))
+        // The remote path changes without refreshing the app's catalog.
+        try await fixture.transport.configure(base: fixture.base, videos: [replacement], files: [])
+        await store.deleteDownloadedRemote(confirmedVideos: original, confirmedBase: fixture.base,
+                                           confirmedConnection: connection)
+        let preflights = await fixture.transport.dataRequests.filter { $0.httpMethod == "HEAD" }
+        try expect(preflights.count == 1 && preflights[0].value(forHTTPHeaderField: "If-Match") == "\"" + video.version! + "\""
+                   && fixture.store.downloadedVideoSnapshots.count == 1,
+                   "stale catalog preflight sends only the original version and does not replace its evidence")
+        try expect(await fixture.transport.deletes().isEmpty,
+                   "a failed version preflight sends no DELETE and never falls back to an unconditional request")
+        try expect(store.activity.message.contains("服务器视频已变化") && store.catalog.entries.count == 1
+                   && store.library.items == [original[0].local],
+                   "server 412 retains the remote catalog and original local video")
+
+        await store.refresh()
+        try expect(store.catalog.pendingCount == 1 && store.catalog.downloadedCount == 0 && store.downloadedVideoSnapshots.isEmpty,
+                   "same-name same-size new remote version is pending until downloaded")
+        await store.deleteDownloadedRemote(confirmedVideos: original, confirmedBase: fixture.base,
+                                           confirmedConnection: store.fileLibrary.connectionID)
+        try expect(await fixture.transport.deletes().isEmpty,
+                   "an old confirmation cannot borrow a new catalog version")
+        await store.downloadAll()
+        let current = store.downloadedVideoSnapshots
+        try expect(current.count == 1 && current[0].local.downloadReceipt?.installationID != original[0].local.downloadReceipt?.installationID,
+                   "replacement download creates a new installation snapshot")
+        await store.deleteDownloadedRemote(confirmedVideos: original, confirmedBase: fixture.base,
+                                           confirmedConnection: store.fileLibrary.connectionID)
+        try expect(await fixture.transport.deletes().isEmpty,
+                   "an old confirmation cannot borrow a newer local installation")
+
+        let url = current[0].local.url
+        try Data(repeating: 0x82, count: Int(video.size)).write(to: url, options: .atomic)
+        await store.deleteDownloadedRemote(confirmedVideos: current, confirmedBase: fixture.base,
+                                           confirmedConnection: store.fileLibrary.connectionID)
+        try expect(await fixture.transport.deletes().isEmpty && store.downloadedVideoSnapshots.isEmpty,
+                   "same-size local file replacement invalidates provenance before DELETE")
+        try expect(FileManager.default.fileExists(atPath: url.path) && store.catalog.entries.count == 1,
+                   "rejected local verification preserves both copies")
+    }
+
+    private static func checkVideoConfirmationDuringPreflight() async throws {
+        let fixture = try BatchFixture()
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        try await fixture.load(videos: [video], files: [])
+        await store.downloadAll()
+        let original = store.downloadedVideoSnapshots
+        try FileManager.default.removeItem(at: original[0].local.url)
+        await store.scan()
+        await store.downloadAll()
+        let replacement = store.downloadedVideoSnapshots
+        try expect(replacement.count == 1 && replacement[0].entry == original[0].entry
+                   && replacement[0].local.downloadReceipt?.installationID != original[0].local.downloadReceipt?.installationID,
+                   "redownloading the same server version creates a distinct local installation")
+        await store.deleteDownloadedRemote(confirmedVideos: original, confirmedBase: fixture.base,
+                                           confirmedConnection: store.fileLibrary.connectionID)
+        try expect(await fixture.transport.deletes().isEmpty,
+                   "old confirmation cannot use a newer installation even when the remote version is unchanged")
+        await fixture.transport.observeNextHead {
+            await MainActor.run {
+                store.server.address = "http://media-b.test/"
+                store.server.address = fixture.base.absoluteString
+            }
+        }
+        await store.deleteDownloadedRemote(confirmedVideos: replacement, confirmedBase: fixture.base,
+                                           confirmedConnection: store.fileLibrary.connectionID)
+        try expect(await fixture.transport.deletes().isEmpty && !store.gate.busy && !store.fileLibrary.batchLocked,
+                   "A-to-B-to-A during HEAD invalidates the confirmation before DELETE and releases both locks")
     }
 
 

@@ -127,7 +127,8 @@ public final class MainActivity extends Activity {
         }
         if (state != null && state.containsKey("downloadUrl")) {
             requestedDownload = new ServerVideos.Movie(state.getString("downloadName"),
-                    state.getLong("downloadBytes"), state.getString("downloadUrl"), state.getBoolean("downloadDirect"));
+                    state.getLong("downloadBytes"), state.getString("downloadUrl"), state.getBoolean("downloadDirect"),
+                    state.getString("downloadType", ""), state.getString("downloadVersion", ""));
             requestedRetryId = state.getString("downloadRetry");
         }
         getWindow().setStatusBarColor(BG);
@@ -169,6 +170,8 @@ public final class MainActivity extends Activity {
             state.putString("downloadUrl", requestedDownload.url);
             state.putLong("downloadBytes", requestedDownload.bytes);
             state.putBoolean("downloadDirect", requestedDownload.direct);
+            state.putString("downloadType", requestedDownload.contentType);
+            state.putString("downloadVersion", requestedDownload.version);
             state.putString("downloadRetry", requestedRetryId);
         }
     }
@@ -315,7 +318,7 @@ public final class MainActivity extends Activity {
         boolean hasExport = false, hasDownloads = false;
         List<VideoLibrary.Entry> records = library.all();
         for (VideoLibrary.Entry e : records) {
-            if (e.downloaded()) sources.putIfAbsent(VideoLibrary.downloadKey(e.source, e.direct, e.bytes), e);
+            if (e.downloaded()) sources.putIfAbsent(VideoLibrary.downloadKey(e.source, e.direct, e.bytes, e.remoteVersion), e);
             hasDownloads |= DownloadedVideoDeletion.eligible(e) && !missing.contains(e.id);
             hasExport |= MovieExporter.eligible(e) && !missing.contains(e.id);
             if (tab == Tab.LOCAL && (filter == 0 || (filter == 1 && e.favorite) || (filter == 2 && e.downloaded()))) rows.add(e);
@@ -374,7 +377,7 @@ public final class MainActivity extends Activity {
     }
 
     private VideoLibrary.Entry source(ServerVideos.Movie movie) {
-        return sources.get(VideoLibrary.downloadKey(movie.url, movie.direct, movie.bytes));
+        return sources.get(VideoLibrary.downloadKey(movie.url, movie.direct, movie.bytes, movie.version));
     }
 
     private void moveAllVideos() {
@@ -622,12 +625,12 @@ public final class MainActivity extends Activity {
                 new AlertDialog.Builder(this).setTitle("公共目录中的影片已移走或删除")
                         .setMessage(e.name).setNegativeButton("返回", null)
                         .setPositiveButton("重新下载", (d, w) ->
-                                download(new ServerVideos.Movie(e.name, e.bytes, e.source, e.direct), e)).show();
+                                download(new ServerVideos.Movie(e.name, e.bytes, e.source, e.direct, "", e.remoteVersion), e)).show();
                 return;
             }
             VideoLibrary.Entry current = library.touch(e.id);
             if (current != null) play(library.uri(current), current.name, false);
-        } else if (VideoLibrary.FAILED.equals(e.state)) download(new ServerVideos.Movie(e.name, e.bytes, e.source, e.direct), e);
+        } else if (VideoLibrary.FAILED.equals(e.state)) download(new ServerVideos.Movie(e.name, e.bytes, e.source, e.direct, "", e.remoteVersion), e);
         else confirmRemove(e);
     }
 
@@ -970,6 +973,7 @@ public final class MainActivity extends Activity {
                         e.state = t.state; e.error = VideoLibrary.FAILED.equals(t.state) ? t.label : "";
                         if (VideoLibrary.READY.equals(t.state)) {
                             e.bytes = t.bytes;
+                            e.localIdentity = t.localIdentity;
                             if (!t.publicUri.isEmpty()) e.publicUri = t.publicUri;
                             if (!t.disk.isEmpty()) e.disk = t.disk;
                             legacyFinished |= LegacyDownloadMigration.needsMigration(e);

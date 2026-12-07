@@ -16,6 +16,7 @@ import android.provider.DocumentsContract;
 import android.system.OsConstants;
 import android.system.ErrnoException;
 import android.system.Os;
+import android.system.StructStat;
 import org.json.JSONObject;
 import org.json.JSONException;
 import java.io.File;
@@ -44,6 +45,10 @@ final class VideoLibrary {
         long bytes = -1, time, job = -1;
         boolean favorite, publicDownload, restoredPrivate, direct;
         String publicUri = "";
+        // The immutable version supplied in this DownloadManager job's If-Match.
+        // Legacy records intentionally have no authority to delete a server file.
+        String remoteVersion = "";
+        String localIdentity = "";
         Entry(String id) { this.id = id; }
         boolean downloaded() { return !disk.isEmpty(); }
     }
@@ -58,10 +63,19 @@ final class VideoLibrary {
         return saved.isEmpty() ? ServerVideos.DEFAULT_ADDRESS : saved;
     }
 
-    // A new size under the same server filename is a different version. Direct links
-    // have no catalogue size, so their exact original URL identifies the transfer.
+    // Version-aware identity keeps an old same-size copy separate from a replacement.
+    // Direct links have no catalogue version; preserve their original URL identity.
     static String downloadKey(String url, boolean direct, long bytes) {
-        return (direct ? "link" : Long.toString(bytes)) + " " + url;
+        return downloadKey(url, direct, bytes, "");
+    }
+
+    static String downloadKey(String url, boolean direct, long bytes, String version) {
+        return (direct ? "link" : bytes + ":" + (ServerVideos.validVersion(version) ? version : "")) + " " + url;
+    }
+
+    static boolean sameDownload(ServerVideos.Movie movie, Entry entry) {
+        return entry != null && entry.source.equals(movie.url) && entry.direct == movie.direct
+                && (movie.direct || (entry.bytes == movie.bytes && entry.remoteVersion.equals(movie.version)));
     }
 
     private Entry parse(String value) {
@@ -78,6 +92,9 @@ final class VideoLibrary {
             e.direct = o.optBoolean("direct");
             e.restoredPrivate = o.optBoolean("restoredPrivate");
             e.publicUri = o.optString("publicUri");
+            String version = o.optString("remoteVersion");
+            e.remoteVersion = ServerVideos.validVersion(version) ? version : "";
+            e.localIdentity = o.optString("localIdentity");
             return e;
         } catch (JSONException ex) { return null; }
     }
@@ -102,7 +119,8 @@ final class VideoLibrary {
                 .put("disk", e.disk).put("state", e.state).put("error", e.error).put("bytes", e.bytes)
                 .put("time", e.time).put("job", e.job).put("favorite", e.favorite)
                 .put("publicDownload", e.publicDownload).put("publicUri", e.publicUri).put("direct", e.direct)
-                .put("restoredPrivate", e.restoredPrivate);
+                .put("restoredPrivate", e.restoredPrivate).put("remoteVersion", e.remoteVersion)
+                .put("localIdentity", e.localIdentity);
         } catch (JSONException ex) { throw new IllegalStateException(ex); }
         return prefs.edit().putString("movie." + e.id, o.toString());
     }
@@ -395,12 +413,10 @@ final class VideoLibrary {
         synchronized (VideoLibrary.class) {
             // Activity recreation can leave a list row referring to an old record.
             for (Entry current : all()) {
-                if (current.source.equals(movie.url) && current.direct == movie.direct
-                        && (movie.direct || current.bytes == movie.bytes)) { prior = current; break; }
+                if (sameDownload(movie, current)) { prior = current; break; }
             }
             if (prior != null) prior = find(prior.id);
-            if (prior != null && (!prior.source.equals(movie.url) || prior.direct != movie.direct
-                    || (!movie.direct && prior.bytes != movie.bytes))) prior = null;
+            if (prior != null && !sameDownload(movie, prior)) prior = null;
             if (prior != null && !FAILED.equals(prior.state) && !missingPublicFile(prior)) return false;
             if (prior != null && !prior.publicDownload) removeTransfer(prior);
             Entry e = prior == null ? new Entry(UUID.randomUUID().toString()) : prior;
@@ -408,6 +424,8 @@ final class VideoLibrary {
             e.direct = movie.direct || e.direct;
             e.name = movie.name; e.source = movie.url; e.bytes = e.direct ? -1 : movie.bytes;
             e.publicDownload = true; e.publicUri = ""; e.restoredPrivate = false;
+            e.remoteVersion = movie.version;
+            e.localIdentity = "";
             long space = Environment.getExternalStorageDirectory().getUsableSpace();
             if (e.bytes > 0 && space > 0 && space < e.bytes) throw new IOException("本机剩余空间不足。");
             // DownloadManager appends the subpath as an encoded URI path. Encode the filename
@@ -418,6 +436,7 @@ final class VideoLibrary {
                     .setDescription("Nice 视频 · Download/" + PUBLIC_FOLDER)
                     .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                     .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, subPath);
+            if (movie.hasVersion()) req.addRequestHeader("If-Match", ServerVideos.versionHeader(movie.version));
             req.allowScanningByMediaScanner();
             e.job = manager().enqueue(req);
             e.state = TRANSFER; e.error = ""; e.time = System.currentTimeMillis();
@@ -431,7 +450,21 @@ final class VideoLibrary {
 
     static final class Transfer {
         String state = TRANSFER, label = "等待下载", publicUri = "", disk = "";
+        String localIdentity = "";
         long bytes, total;
+    }
+
+    static String localIdentity(ParcelFileDescriptor fd) throws IOException {
+        // Android 8.0 exposes only second-resolution times. It can still download
+        // and play, but lacks sufficient local generation evidence for source cleanup.
+        if (Build.VERSION.SDK_INT < 27) return "";
+        try {
+            StructStat stat = Os.fstat(fd.getFileDescriptor());
+            if (!OsConstants.S_ISREG(stat.st_mode) || stat.st_size <= 0) return "";
+            return stat.st_dev + ":" + stat.st_ino + ":" + stat.st_size + ":"
+                    + stat.st_mtim.tv_sec + ":" + stat.st_mtim.tv_nsec + ":"
+                    + stat.st_ctim.tv_sec + ":" + stat.st_ctim.tv_nsec;
+        } catch (ErrnoException ex) { throw new IOException("无法核验本机副本版本。", ex); }
     }
 
     static boolean invalidVideoPayload(ParcelFileDescriptor fd, String contentType) throws IOException {
@@ -498,6 +531,7 @@ final class VideoLibrary {
                     } catch (IOException | SecurityException ignored) {}
                 }
                 try (ParcelFileDescriptor fd = openDownload(e)) {
+                    String before = localIdentity(fd);
                     long size = fd.getStatSize();
                     String mime = c.getString(c.getColumnIndexOrThrow(DownloadManager.COLUMN_MEDIA_TYPE));
                     if (invalidVideoPayload(fd, mime) || (e.direct && !containsVideo(fd))) {
@@ -506,6 +540,8 @@ final class VideoLibrary {
                     } else if (size > 0 && (expected < 0 || size == expected)) {
                         t.state = READY;
                         t.bytes = size;
+                        if (ServerVideos.validVersion(e.remoteVersion) && before.equals(localIdentity(fd)))
+                            t.localIdentity = before;
                     } else { t.state = FAILED; t.label = "文件不完整或已移除"; }
                 } catch (FileNotFoundException ex) { t.state = FAILED; t.label = "下载文件已移除"; }
             }

@@ -15,7 +15,8 @@ import (
 )
 
 // Native uploads are create-only. They never use ParseMultipartForm or expose
-// partially received videos. The existing browser multipart endpoint is unchanged.
+// partially received videos. Browser multipart uploads also publish atomically,
+// but retain their existing explicit overwrite behavior.
 const nativeUploadMaxBytes int64 = 20 << 30
 
 var uploadIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)

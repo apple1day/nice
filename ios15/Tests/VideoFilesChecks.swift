@@ -30,7 +30,7 @@ struct VideoFilesChecks {
         let binary = Data(repeating: 0x80, count: 24)
         let temporary = scratch.appendingPathComponent("temp-video")
         try binary.write(to: temporary)
-        let ok = HTTPURLResponse(url: base, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "video/mp4"])!
+        let ok = HTTPURLResponse(url: URL(string: clip.downloadUrl, relativeTo: base)!.absoluteURL, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "video/mp4"])!
         let item = try await files.install(temporary, response: ok, entry: entry)
         try expect(try Data(contentsOf: item.url) == binary, "download installation")
         try expect(try await files.existing(entry) == item, "installed size lookup")
@@ -83,8 +83,76 @@ struct VideoFilesChecks {
         try expect(await files.remove([current]) == [current], "local removal idempotent")
 
         try await checkLocalImports(files: files, folder: downloads, scratch: scratch)
+        try await checkVideoVersionReceipts(scratch: scratch, base: base)
 
         print("VideoFilesChecks passed")
+    }
+
+    private static func checkVideoVersionReceipts(scratch: URL, base: URL) async throws {
+        let fm = FileManager.default
+        let folder = scratch.appendingPathComponent("VersionedDownloads")
+        let files = VideoFiles(folder: folder)
+        let version = String(repeating: "a", count: 64)
+        let video = Video(name: "same.mp4", size: 24, contentType: "video/mp4", downloadUrl: "/api/download/same.mp4", version: version)
+        let entries = try await files.catalog(data: JSONEncoder().encode(["videos": [video]]), base: base)
+        let entry = entries[0]
+        let url = try VideoVersionPolicy.downloadURL(entry, base: base)
+        let request = try VideoVersionPolicy.downloadRequest(entry, base: base)
+        try expect(request.value(forHTTPHeaderField: "If-Match") == "\"" + version + "\"", "versioned request uses exact If-Match")
+        let bytes = Data(repeating: 0x80, count: 24)
+        let temporary = scratch.appendingPathComponent("versioned-download.tmp")
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+            headerFields: ["Content-Type": "video/mp4", "ETag": "\"" + version + "\"", "X-Nice-Video-Version": "1"])!
+        try bytes.write(to: temporary)
+        let installed = try await files.install(temporary, response: response, entry: entry)
+        guard let snapshot = VideoRemoteDeletionSnapshot(entry: entry, local: installed) else {
+            throw Failure(message: "versioned download did not receive provenance")
+        }
+        let restarted = VideoFiles(folder: folder)
+        let restored = try await restarted.scan()
+        let restoredIsVerified = try await restarted.verified(snapshot)
+        try expect(restored == [installed] && restoredIsVerified,
+                   "persisted video receipt survives restart with its original installation identity")
+
+        let changed = Video(name: video.name, size: video.size, contentType: video.contentType,
+                            downloadUrl: video.downloadUrl, version: String(repeating: "b", count: 64))
+        let next = try await files.catalog(data: JSONEncoder().encode(["videos": [changed]]), base: base)[0]
+        try expect(next.filename == entry.filename && !next.matches(installed), "legacy disk identity is stable while remote version matching is strict")
+        try expect(try await files.existing(next) == nil && VideoRemoteDeletionSnapshot(entry: next, local: installed) == nil,
+                   "a catalog refresh never lends a newer version to old local bytes")
+        try Data(repeating: 0x81, count: 24).write(to: temporary)
+        let badReplacement = try? await files.install(temporary, response: response, entry: next)
+        try expect(badReplacement == nil && (try? Data(contentsOf: installed.url)) == bytes,
+                   "response version mismatch preserves the previous local copy")
+
+        let oldDate = try fm.attributesOfItem(atPath: installed.url.path)[.modificationDate] as! Date
+        try Data(repeating: 0x82, count: 24).write(to: installed.url)
+        try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: installed.url.path)
+        let editedIsVerified = try await files.verified(snapshot)
+        let existingEdited = try await files.existing(entry)
+        try expect(!editedIsVerified && existingEdited == nil,
+                   "in-place same-length edits with restored mtime still lose provenance through ctime")
+        let edited = try await files.scan()[0]
+        let editedPlayback = try await files.playbackURL(edited)
+        try expect(edited.downloadReceipt == nil && editedPlayback == edited.url,
+                   "modified local files stay playable without authorizing remote cleanup")
+
+        try bytes.write(to: temporary)
+        _ = try await files.install(temporary, response: response, entry: entry)
+        let index = folder.appendingPathComponent(".nice-video-downloads.json")
+        try Data("not a receipt".utf8).write(to: index)
+        let corrupt = VideoFiles(folder: folder)
+        let recovered = try await corrupt.scan()[0]
+        try expect(recovered.downloadReceipt == nil && VideoRemoteDeletionSnapshot(entry: entry, local: recovered) == nil,
+                   "a corrupt provenance index fails closed without hiding local video")
+
+        try fm.removeItem(at: index)
+        try fm.createDirectory(at: index, withIntermediateDirectories: false)
+        try bytes.write(to: temporary)
+        let interrupted = try? await corrupt.install(temporary, response: response, entry: entry)
+        let failedReceipt = try await corrupt.existing(entry)
+        try expect(interrupted == nil && failedReceipt == nil,
+                   "an index commit failure cannot publish a cleanup receipt for newly installed bytes")
     }
 
     private static func checkLocalImports(files: VideoFiles, folder: URL, scratch: URL) async throws {

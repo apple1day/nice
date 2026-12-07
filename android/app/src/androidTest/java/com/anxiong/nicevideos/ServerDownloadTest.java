@@ -31,6 +31,9 @@ import java.net.Socket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -52,9 +55,12 @@ public final class ServerDownloadTest {
         final byte[] media;
         final List<String> deletes = new CopyOnWriteArrayList<>();
         final List<String> transferEvents = new CopyOnWriteArrayList<>();
+        final List<String> deleteValidators = new CopyOnWriteArrayList<>();
+        final List<String> downloadValidators = new CopyOnWriteArrayList<>();
         volatile int listedSize;
+        volatile int revision;
         volatile Exception failure;
-        volatile boolean downloaded, rejectDeletion, removed, truncateFirst;
+        volatile boolean downloaded, rejectDeletion, removed, truncateFirst, replaceOnDelete, omitVersion, omitCapability;
         LocalServer() throws Exception {
             try (InputStream input = InstrumentationRegistry.getInstrumentation().getContext()
                     .getAssets().open("moving-sbs.mp4"); ByteArrayOutputStream buffer = new ByteArrayOutputStream()) {
@@ -71,9 +77,18 @@ public final class ServerDownloadTest {
             worker.start();
         }
         String address() { return "http://127.0.0.1:" + socket.getLocalPort(); }
+        String version(String name) throws Exception {
+            byte[] identity = (name + ":" + (NAME.equals(name) ? listedSize : media.length) + ":" + revision)
+                    .getBytes(StandardCharsets.UTF_8);
+            StringBuilder token = new StringBuilder();
+            for (byte b : MessageDigest.getInstance("SHA-256").digest(identity)) token.append(String.format("%02x", b));
+            return token.toString();
+        }
         private JSONObject row(String name, int size) throws Exception {
-            return new JSONObject().put("name", name).put("size", size)
+            JSONObject result = new JSONObject().put("name", name).put("size", size)
                     .put("contentType", "video/mp4").put("downloadUrl", "/api/download/" + Uri.encode(name));
+            if (!omitVersion) result.put("version", version(name));
+            return result;
         }
         private byte[] index() throws Exception {
             JSONArray videos = new JSONArray();
@@ -92,23 +107,41 @@ public final class ServerDownloadTest {
                         if (line == null) continue;
                         String[] request = line.split(" ", 3);
                         String path = new URI(request[1]).getPath();
-                        while ((line = in.readLine()) != null && !line.isEmpty()) { /* headers */ }
+                        Map<String, String> requestHeaders = new HashMap<>();
+                        while ((line = in.readLine()) != null && !line.isEmpty()) {
+                            int separator = line.indexOf(':');
+                            if (separator > 0) requestHeaders.put(line.substring(0, separator).toLowerCase(java.util.Locale.ROOT),
+                                    line.substring(separator + 1).trim());
+                        }
                         boolean list = "GET".equals(request[0]) && "/api/videos".equals(path);
                         boolean movie = ("/api/download/" + NAME).equals(path)
                                 || ("/api/download/" + REMOTE_ONLY).equals(path);
                         boolean delete = "DELETE".equals(request[0]) && path.startsWith("/api/videos/");
+                        String target = delete ? path.substring("/api/videos/".length())
+                                : movie ? path.substring("/api/download/".length()) : "";
+                        if (delete && replaceOnDelete) { revision++; replaceOnDelete = false; }
+                        String validator = "\"" + version(target) + "\"";
+                        String ifMatch = requestHeaders.get("if-match");
+                        boolean mismatch = ifMatch != null && !ifMatch.equals(validator);
                         if (delete) {
-                            String target = path.substring("/api/videos/".length());
                             deletes.add(target);
+                            deleteValidators.add(ifMatch == null ? "" : ifMatch);
                             transferEvents.add("DELETE " + target);
-                            if (!rejectDeletion && NAME.equals(target)) removed = true;
+                            if (!rejectDeletion && ifMatch != null && !mismatch && NAME.equals(target)) removed = true;
                         }
+                        if (movie && "GET".equals(request[0])) downloadValidators.add(ifMatch == null ? "" : ifMatch);
                         byte[] response = list ? index() : movie ? (path.endsWith(NAME)
                                 ? Arrays.copyOf(media, truncateFirst ? listedSize - 8 : listedSize) : media) : new byte[0];
+                        if (delete) response = new JSONObject().put("deleted", target).put("version", version(target))
+                                .toString().getBytes(StandardCharsets.UTF_8);
                         String status = list || movie || delete ? "200 OK" : "404 Not Found";
                         if (delete && rejectDeletion) status = "500 Internal Server Error";
+                        if (delete && ifMatch == null) status = "428 Precondition Required";
+                        if ((delete || movie) && mismatch) { status = "412 Precondition Failed"; response = new byte[0]; }
                         String headers = "HTTP/1.1 " + status
                                 + "\r\nContent-Type: " + (movie ? "video/mp4" : "application/json")
+                                + (movie ? "\r\nETag: " + validator : "")
+                                + (!omitCapability ? "\r\nX-Nice-Video-Version: 1" : "")
                                 + "\r\nContent-Length: " + response.length + "\r\nConnection: close\r\n\r\n";
                         OutputStream out = connection.getOutputStream();
                         out.write(headers.getBytes(StandardCharsets.US_ASCII));
@@ -173,6 +206,141 @@ public final class ServerDownloadTest {
         } finally {
             library.prefs.edit().putString("server", previous).commit();
         }
+    }
+
+    @Test public void missingAndMalformedVersionsCannotAuthorizeDeletion() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        VideoLibrary library = new VideoLibrary(context);
+        try (LocalServer server = new LocalServer()) {
+            String base = server.address();
+            ServerVideos.Movie current = ServerVideos.list(base).get(0);
+            VideoLibrary.Entry legacy = new VideoLibrary.Entry(UUID.randomUUID().toString());
+            legacy.name = current.name; legacy.source = current.url; legacy.bytes = current.bytes;
+            legacy.disk = legacy.id + ".mp4";
+            legacy.localIdentity = "old-local-file";
+            assertTrue(library.saveCommitted(legacy));
+            try {
+                assertEquals("", library.find(legacy.id).remoteVersion);
+                assertEquals(0, DownloadedServerDeletion.plan(base, Collections.singletonList(current),
+                        Collections.singletonList(library.find(legacy.id))).size());
+                assertFalse(VideoLibrary.sameDownload(current, legacy));
+                assertNotEquals(VideoLibrary.downloadKey(current.url, false, current.bytes, current.version),
+                        VideoLibrary.downloadKey(legacy.source, false, legacy.bytes, legacy.remoteVersion));
+                for (String invalid : Arrays.asList("", "*", "W/\"" + current.version + "\"",
+                        current.version.toUpperCase(java.util.Locale.ROOT), "\"" + current.version + "\"")) {
+                    ServerVideos.Movie unverified = new ServerVideos.Movie(current.name, current.bytes, current.url,
+                            false, current.contentType, invalid);
+                    assertFalse(unverified.hasVersion());
+                    try { ServerVideos.delete(base, unverified); fail("Unversioned deletion reached the network"); }
+                    catch (IOException expected) { /* No remote deletion is allowed without an exact version. */ }
+                }
+                server.omitVersion = true;
+                assertFalse(ServerVideos.list(base).get(0).hasVersion());
+                assertTrue(server.deletes.isEmpty());
+            } finally { library.prefs.edit().remove("movie." + legacy.id).commit(); }
+        }
+    }
+
+    @Test @SdkSuppress(minSdkVersion = 27)
+    public void sameSizeReplacementBetweenListAndDeleteIsRejectedAndLocalMutationSkipsDelete() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        VideoLibrary library = new VideoLibrary(context);
+        try (LocalServer server = new LocalServer()) {
+            String base = server.address();
+            ServerVideos.Movie downloaded = ServerVideos.list(base).get(0);
+            VideoLibrary.Entry entry = new VideoLibrary.Entry(UUID.randomUUID().toString());
+            entry.name = downloaded.name; entry.source = downloaded.url; entry.bytes = downloaded.bytes;
+            entry.remoteVersion = downloaded.version; entry.disk = entry.id + ".mp4";
+            File copy = library.file(entry);
+            try {
+                Files.write(copy.toPath(), server.media);
+                try (android.os.ParcelFileDescriptor fd = library.openMovie(entry)) {
+                    entry.localIdentity = VideoLibrary.localIdentity(fd);
+                }
+                assertTrue(library.saveCommitted(entry));
+                DownloadedServerDeletion.Plan plan = DownloadedServerDeletion.plan(base,
+                        Collections.singletonList(downloaded), Collections.singletonList(entry));
+                assertEquals(1, plan.size());
+                server.omitCapability = true;
+                assertEquals(1, DownloadedServerDeletion.run(plan, library, () -> true).failed);
+                assertTrue(server.deletes.isEmpty());
+                server.omitCapability = false;
+                server.replaceOnDelete = true;
+                DownloadedServerDeletion.Result result = DownloadedServerDeletion.run(plan, library, () -> true);
+                assertEquals(0, result.deleted);
+                assertEquals(1, result.failed);
+                assertFalse(server.removed);
+                assertEquals(Collections.singletonList("\"" + downloaded.version + "\""), server.deleteValidators);
+                assertNotEquals(downloaded.version, server.version(NAME));
+                assertArrayEquals(server.media, Files.readAllBytes(copy.toPath()));
+
+                // Restore the remote generation only in this fixture, then replace the local
+                // file with same-sized bytes. Its new inode must revoke cleanup eligibility.
+                server.revision--;
+                Files.delete(copy.toPath());
+                Files.write(copy.toPath(), server.media);
+                DownloadedServerDeletion.Result changedLocal = DownloadedServerDeletion.run(plan, library, () -> true);
+                assertEquals(1, changedLocal.skipped);
+                assertEquals(1, server.deletes.size());
+                assertFalse(server.removed);
+            } finally { library.remove(entry); }
+        }
+    }
+
+    @Test @SdkSuppress(minSdkVersion = 29)
+    public void sameSizeNewGenerationCreatesANewSystemDownloadWithItsOwnCondition() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        VideoLibrary library = new VideoLibrary(context);
+        try (LocalServer server = new LocalServer()) {
+            String base = server.address();
+            try {
+                ServerVideos.Movie original = ServerVideos.list(base).get(0);
+                assertTrue(library.enqueue(original, null));
+                completeSystemDownload(library, original);
+                VideoLibrary.Entry oldCopy = library.all().stream()
+                        .filter(e -> original.url.equals(e.source)).findFirst().get();
+                assertEquals(original.version, oldCopy.remoteVersion);
+                assertFalse(oldCopy.localIdentity.isEmpty());
+                server.revision++;
+                ServerVideos.Movie replacement = ServerVideos.list(base).get(0);
+                assertEquals(original.bytes, replacement.bytes);
+                assertNotEquals(original.version, replacement.version);
+                assertTrue(library.enqueue(replacement, oldCopy));
+                completeSystemDownload(library, replacement);
+                assertEquals(2, library.all().stream().filter(e -> original.url.equals(e.source)).count());
+                assertEquals(original.version, library.find(oldCopy.id).remoteVersion);
+                assertEquals(VideoLibrary.READY, library.find(oldCopy.id).state);
+                assertEquals(Arrays.asList("\"" + original.version + "\"", "\"" + replacement.version + "\""),
+                        server.downloadValidators);
+                assertEquals(0, DownloadedServerDeletion.plan(base, Collections.singletonList(replacement),
+                        Collections.singletonList(oldCopy)).size());
+                assertTrue(server.deletes.isEmpty());
+            } finally {
+                for (VideoLibrary.Entry e : library.all()) if (e.source.startsWith(base + "/")) library.remove(e);
+            }
+        }
+    }
+
+    private static void completeSystemDownload(VideoLibrary library, ServerVideos.Movie movie) {
+        await("Versioned system download did not complete", 60, () -> {
+            for (VideoLibrary.Entry entry : library.all()) {
+                if (!VideoLibrary.sameDownload(movie, entry)) continue;
+                if (VideoLibrary.READY.equals(entry.state)) return true;
+                try {
+                    VideoLibrary.Transfer status = library.check(entry);
+                    if (VideoLibrary.FAILED.equals(status.state)) fail(status.label);
+                    if (VideoLibrary.READY.equals(status.state)) {
+                        entry.state = status.state; entry.bytes = status.bytes;
+                        entry.localIdentity = status.localIdentity;
+                        if (!status.publicUri.isEmpty()) entry.publicUri = status.publicUri;
+                        if (!status.disk.isEmpty()) entry.disk = status.disk;
+                        assertTrue(library.saveCommitted(entry));
+                        return true;
+                    }
+                } catch (IOException ex) { throw new AssertionError(ex); }
+            }
+            return false;
+        });
     }
 
     @Test @SdkSuppress(minSdkVersion = 29)
@@ -283,7 +451,8 @@ public final class ServerDownloadTest {
         }
     }
 
-    @Test public void unsafeLocalCopiesNeverSendDeleteAndServerFailureKeepsTheCopy() throws Exception {
+    @Test @SdkSuppress(minSdkVersion = 27)
+    public void unsafeLocalCopiesNeverSendDeleteAndServerFailureKeepsTheCopy() throws Exception {
         Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
         VideoLibrary library = new VideoLibrary(context);
         try (LocalServer server = new LocalServer()) {
@@ -293,17 +462,28 @@ public final class ServerDownloadTest {
             entry.name = NAME;
             entry.source = ServerVideos.downloadEndpoint(base, NAME);
             entry.bytes = server.media.length;
+            entry.remoteVersion = server.version(NAME);
             entry.disk = entry.id + ".mp4";
             File copy = library.file(entry);
             try {
+                Files.write(copy.toPath(), server.media);
+                try (android.os.ParcelFileDescriptor fd = library.openMovie(entry)) {
+                    entry.localIdentity = VideoLibrary.localIdentity(fd);
+                }
                 assertTrue(library.saveCommitted(entry));
                 DownloadedServerDeletion.Plan snapshot = DownloadedServerDeletion.plan(base, catalog, library.all());
                 assertEquals(1, snapshot.size());
+                Files.delete(copy.toPath());
                 assertFalse(copy.exists());
                 assertEquals(1, DownloadedServerDeletion.run(snapshot, library, () -> true).skipped);
                 Files.write(copy.toPath(), Arrays.copyOf(server.media, server.media.length - 8));
                 assertEquals(1, DownloadedServerDeletion.run(snapshot, library, () -> true).skipped);
                 Files.write(copy.toPath(), server.media);
+                try (android.os.ParcelFileDescriptor fd = library.openMovie(entry)) {
+                    entry.localIdentity = VideoLibrary.localIdentity(fd);
+                }
+                assertTrue(library.saveCommitted(entry));
+                snapshot = DownloadedServerDeletion.plan(base, catalog, library.all());
 
                 entry.state = VideoLibrary.TRANSFER;
                 assertTrue(library.saveCommitted(entry));
@@ -323,6 +503,7 @@ public final class ServerDownloadTest {
                 assertEquals(1, failure.failed);
                 assertEquals(0, failure.deleted);
                 assertEquals(Collections.singletonList(NAME), server.deletes);
+                assertEquals(Collections.singletonList("\"" + entry.remoteVersion + "\""), server.deleteValidators);
                 assertEquals(VideoLibrary.READY, library.find(entry.id).state);
                 assertArrayEquals(server.media, Files.readAllBytes(copy.toPath()));
                 assertFalse(server.removed);
@@ -332,7 +513,8 @@ public final class ServerDownloadTest {
         }
     }
 
-    @Test public void serverDeleteRequiresTheSameCompletedCopyAndPreservesItsBytes() throws Exception {
+    @Test @SdkSuppress(minSdkVersion = 27)
+    public void serverDeleteRequiresTheSameCompletedCopyAndPreservesItsBytes() throws Exception {
         Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
         VideoLibrary library = new VideoLibrary(context);
         String previous = library.prefs.getString("server", null);
@@ -354,6 +536,9 @@ public final class ServerDownloadTest {
                 assertEquals("System download: " + e.state + " / " + e.error, VideoLibrary.READY, e.state);
                 assertTrue("Download route didn't receive GET for the decoded filename", server.downloaded);
                 assertEquals(server.media.length, e.bytes);
+                assertEquals(server.version(NAME), e.remoteVersion);
+                assertFalse(e.localIdentity.isEmpty());
+                assertEquals(Collections.singletonList("\"" + e.remoteVersion + "\""), server.downloadValidators);
                 assertTrue(e.publicDownload);
                 File expected = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
                         "NiceVideos/" + e.disk);
@@ -369,6 +554,11 @@ public final class ServerDownloadTest {
                 assertEquals(1, selected.size());
                 // Neither a different server nor a same-name replacement can reuse this download.
                 assertEquals(0, DownloadedServerDeletion.plan("http://127.0.0.1:1", catalog, library.all()).size());
+                server.revision++;
+                assertEquals(0, DownloadedServerDeletion.plan(base, ServerVideos.list(base), library.all()).size());
+                assertEquals(1, DownloadedServerDeletion.run(selected, library, () -> true).skipped);
+                assertTrue(server.deletes.isEmpty());
+                server.revision--;
                 server.listedSize++;
                 DownloadedServerDeletion.Result stale = DownloadedServerDeletion.run(selected, library, () -> true);
                 assertEquals(0, stale.deleted);

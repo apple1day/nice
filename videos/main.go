@@ -31,6 +31,7 @@ type videoMeta struct {
 	ContentType  string `json:"contentType"`
 	URL          string `json:"url"`                    // 播放地址
 	DownloadURL  string `json:"downloadUrl"`            // 下载地址
+	Version      string `json:"version,omitempty"`      // 不透明文件世代，用于条件下载/删除
 	Downloaded   bool   `json:"downloaded"`             // 是否已被下载过
 	DownloadedAt string `json:"downloadedAt,omitempty"` // 最近一次下载时间
 }
@@ -203,6 +204,7 @@ func contentTypeOf(name string) string {
 
 // listVideos 返回视频列表
 func listVideos(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Nice-Video-Version", "1")
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -214,7 +216,15 @@ func listVideos(w http.ResponseWriter, r *http.Request) {
 	}
 	videos := make([]videoMeta, 0)
 	for _, name := range listVideoNames(entries) {
-		info, err := os.Stat(filepath.Join(videoDir, name))
+		file, info, err := openVersionedVideo(videoDir, name)
+		if err != nil {
+			continue
+		}
+		version, err := videoVersion(videoDir, name, info)
+		if err == nil {
+			err = videoStillAtPath(videoDir, name, info)
+		}
+		_ = file.Close()
 		if err != nil {
 			continue
 		}
@@ -225,6 +235,7 @@ func listVideos(w http.ResponseWriter, r *http.Request) {
 			ContentType:  contentTypeOf(name),
 			URL:          "/api/stream/" + url.PathEscape(name),
 			DownloadURL:  "/api/download/" + url.PathEscape(name),
+			Version:      version,
 			Downloaded:   downloaded,
 			DownloadedAt: at,
 		})
@@ -233,6 +244,7 @@ func listVideos(w http.ResponseWriter, r *http.Request) {
 	sort.Slice(videos, func(i, j int) bool {
 		return videos[i].Name < videos[j].Name
 	})
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, map[string]any{"videos": videos})
 }
 
@@ -240,11 +252,11 @@ func listVideos(w http.ResponseWriter, r *http.Request) {
 func listVideoNames(entries []os.DirEntry) []string {
 	names := make([]string, 0, len(entries))
 	for _, e := range entries {
-		if e.IsDir() {
+		if !e.Type().IsRegular() {
 			continue
 		}
 		name := e.Name()
-		if _, ok := videoExts[strings.ToLower(filepath.Ext(name))]; ok {
+		if validVideoName(name) {
 			names = append(names, name)
 		}
 	}
@@ -289,30 +301,7 @@ func streamVideo(w http.ResponseWriter, r *http.Request) {
 
 // downloadVideo 以附件形式下载
 func downloadVideo(w http.ResponseWriter, r *http.Request) {
-	name := strings.TrimPrefix(r.URL.Path, "/api/download/")
-	path, ok := safePath(name)
-	if !ok {
-		http.Error(w, "非法文件名", http.StatusBadRequest)
-		return
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		http.Error(w, "视频不存在", http.StatusNotFound)
-		return
-	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		http.Error(w, "读取文件信息失败", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", contentTypeOf(name))
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", name))
-	w.Header().Set("Accept-Ranges", "bytes")
-	markDownloaded(name)
-	log.Printf("[DOWNLOAD] 记录下载: %s", name)
-	http.ServeContent(w, r, name, info.ModTime(), f)
+	serveVersionedVideoDownload(w, r, videoDir)
 }
 
 // downloadAllVideos 把全部视频打包成 zip 一次性下载，并标记为已下载
@@ -417,7 +406,9 @@ func uploadVideo(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "打开上传文件失败", http.StatusInternalServerError)
 			return
 		}
-		out, err := os.Create(dst)
+		// Receive privately, then publish atomically. In-place truncation could
+		// otherwise mutate the inode being downloaded or checked for deletion.
+		out, err := os.CreateTemp(videoDir, ".nice-web-upload-*.part")
 		if err != nil {
 			src.Close()
 			http.Error(w, "保存文件失败", http.StatusInternalServerError)
@@ -426,11 +417,30 @@ func uploadVideo(w http.ResponseWriter, r *http.Request) {
 		if _, err := io.Copy(out, src); err != nil {
 			src.Close()
 			out.Close()
+			_ = os.Remove(out.Name())
 			http.Error(w, "写入文件失败", http.StatusInternalServerError)
 			return
 		}
 		src.Close()
-		out.Close()
+		if err := out.Sync(); err != nil {
+			out.Close()
+			_ = os.Remove(out.Name())
+			http.Error(w, "保存上传文件失败", http.StatusInternalServerError)
+			return
+		}
+		if err := out.Close(); err != nil {
+			_ = os.Remove(out.Name())
+			http.Error(w, "关闭上传文件失败", http.StatusInternalServerError)
+			return
+		}
+		videoDeleteMu.Lock()
+		err = os.Rename(out.Name(), dst)
+		videoDeleteMu.Unlock()
+		if err != nil {
+			_ = os.Remove(out.Name())
+			http.Error(w, "发布上传文件失败", http.StatusInternalServerError)
+			return
+		}
 		uploaded = append(uploaded, header.Filename)
 	}
 	writeJSON(w, map[string]any{"uploaded": uploaded})
@@ -438,33 +448,7 @@ func uploadVideo(w http.ResponseWriter, r *http.Request) {
 
 // deleteVideo 删除视频
 func deleteVideo(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodDelete {
-		log.Printf("[DELETE] 方法不允许: %s %s", r.Method, r.URL.Path)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	name := strings.TrimPrefix(r.URL.Path, "/api/videos/")
-	log.Printf("[DELETE] 收到删除请求 raw=%q decoded=%q", r.URL.Path, name)
-	path, ok := safePath(name)
-	if !ok {
-		log.Printf("[DELETE] 非法文件名被拒绝: %q", name)
-		writeJSONErr(w, "非法文件名", http.StatusBadRequest)
-		return
-	}
-	log.Printf("[DELETE] 解析到目标文件: %s", path)
-	if err := os.Remove(path); err != nil {
-		if os.IsNotExist(err) {
-			log.Printf("[DELETE] 文件不存在: %s", path)
-			writeJSONErr(w, "视频不存在", http.StatusNotFound)
-			return
-		}
-		// 打印底层错误，方便定位（权限不足 / 文件被占用等）
-		log.Printf("[DELETE] 删除失败: %s 错误: %v", path, err)
-		writeJSONErr(w, "删除失败: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-	log.Printf("[DELETE] 删除成功: %s", path)
-	writeJSON(w, map[string]any{"deleted": name})
+	serveVersionedVideoDelete(w, r, videoDir)
 }
 
 // writeJSONErr 返回带错误信息的 JSON，便于前端直接展示
@@ -505,7 +489,7 @@ func cors(next http.Handler) http.Handler {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, If-Match")
-		w.Header().Set("Access-Control-Expose-Headers", "ETag")
+		w.Header().Set("Access-Control-Expose-Headers", "ETag, X-Nice-Video-Version")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -542,6 +526,7 @@ func spaHandler() http.Handler {
 }
 
 func main() {
+	recoverStagedVideoDeletes(videoDir)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/videos", listVideos)
 	mux.HandleFunc("/api/videos/", deleteVideo) // DELETE /api/videos/{name}

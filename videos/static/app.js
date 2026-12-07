@@ -98,12 +98,7 @@ function render() {
       e.stopPropagation();
       if (!confirm('确定删除「' + v.name + '」？')) return;
       try {
-        const res = await fetch('/api/videos/' + encodeURIComponent(v.name), { method: 'DELETE' });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          showToast('删除失败: ' + (data.error || res.status));
-          return;
-        }
+        await requestVideoDeletion(v);
         showToast('已删除: ' + v.name);
         loadVideos();
       } catch (err) {
@@ -113,6 +108,29 @@ function render() {
     card.addEventListener('click', () => openPlayer(v));
 
     grid.appendChild(card);
+  }
+}
+
+async function requestVideoDeletion(v) {
+  if (!/^[0-9a-f]{64}$/.test(v.version || '')) {
+    throw new Error('缺少视频版本，未删除；请更新服务器并刷新列表');
+  }
+  showToast('正在校验视频版本，大文件可能需要一些时间…');
+  const match = '"' + v.version + '"';
+  const check = await fetch('/api/download/' + encodeURIComponent(v.name), {
+    method: 'HEAD', headers: { 'If-Match': match }, cache: 'no-store'
+  });
+  if (check.status !== 200 || check.headers.get('ETag') !== match ||
+      check.headers.get('X-Nice-Video-Version') !== '1') {
+    throw new Error('视频版本已变化或服务器不支持安全删除，未删除；请更新服务器并刷新列表');
+  }
+  const res = await fetch('/api/videos/' + encodeURIComponent(v.name), {
+    method: 'DELETE', headers: { 'If-Match': match }, cache: 'no-store'
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  if (res.headers.get('X-Nice-Video-Version') !== '1' || data.deleted !== v.name || data.version !== v.version) {
+    throw new Error('服务器未返回对应视频版本的删除回执，请刷新列表核对');
   }
 }
 
@@ -183,12 +201,7 @@ async function deleteVideoAt(index) {
   if (!v) return;
   if (!confirm('确定删除「' + v.name + '」？')) return;
   try {
-    const res = await fetch('/api/videos/' + encodeURIComponent(v.name), { method: 'DELETE' });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      showToast('删除失败: ' + (data.error || res.status));
-      return;
-    }
+    await requestVideoDeletion(v);
     showToast('已删除: ' + v.name);
     const target = index; // 删除后同一位置会补上原后续视频
     await loadVideos();
