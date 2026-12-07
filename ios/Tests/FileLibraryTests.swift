@@ -296,10 +296,74 @@ final class FileLibraryTests: XCTestCase {
             context.fill(CGRect(x: 0, y: 0, width: 1200, height: 600))
         }.pngData()!
         try bytes.write(to: url)
-        let image = try FileImageLoader.downsample(url, maximumPixelSize: 120)
+        let image = try PhotoImageDecoder.decode(url, maximumPixelSize: 120).image
         XCTAssertLessThanOrEqual(image.cgImage!.width, 120)
         XCTAssertLessThanOrEqual(image.cgImage!.height, 120)
         try Data("not an image".utf8).write(to: url)
-        XCTAssertThrowsError(try FileImageLoader.downsample(url))
+        XCTAssertThrowsError(try PhotoImageDecoder.decode(url, maximumPixelSize: 2560))
+    }
+
+    @MainActor func testImageBatchDeletionKeepsDocumentsUnselectedImagesAndNewDownloadAttempts() async throws {
+        let storage = try disk()
+        let names: [(String, LibraryFileKind)] = [
+            ("delete.png", .image), ("keep.png", .image), ("retry.png", .image), ("notes.txt", .file)
+        ]
+        var records: [LibraryFileRecord] = []
+        for (name, kind) in names {
+            var record = LibraryFileRecord(file: file(name, kind: kind), server: source)
+            try install(record, bytes: Data([1, 2, 3, 4]), disk: storage)
+            record.state = .complete
+            records.append(record)
+        }
+        let staleRetry = records[2]
+        records[2].attempt = UUID().uuidString
+        try storage.saveRecords(records)
+        let store = FileLibraryStore(storage: storage)
+        defer { store.invalidate() }
+
+        let result = await store.deleteImages([records[0], records[0], staleRetry, records[3]])
+        XCTAssertEqual(result.deleted, 1)
+        XCTAssertEqual(result.skipped, 2)
+        XCTAssertTrue(result.failures.isEmpty)
+        XCTAssertEqual(store.records, Array(records.dropFirst()))
+        XCTAssertEqual(try storage.loadRecords(), Array(records.dropFirst()))
+        XCTAssertNil(try storage.verifiedURL(for: records[0]))
+        for record in records.dropFirst() {
+            XCTAssertEqual(try Data(contentsOf: store.localURL(for: record)), Data([1, 2, 3, 4]))
+        }
+        XCTAssertFalse(store.deletingLocalImages)
+    }
+
+    @MainActor func testImageBatchPartialFailureKeepsFailedRecordAndReportsActualSuccesses() async throws {
+        let storage = try disk()
+        var records: [LibraryFileRecord] = []
+        for name in ["first.png", "protected.png", "last.png"] {
+            var record = LibraryFileRecord(file: file(name, kind: .image), server: source)
+            try install(record, bytes: Data([1, 2, 3, 4]), disk: storage)
+            record.state = .complete
+            records.append(record)
+        }
+        try storage.saveRecords(records)
+        let store = FileLibraryStore(storage: storage)
+        defer { store.invalidate() }
+        // A path changed outside the app after confirmation must be protected,
+        // while independent confirmed images can still be removed.
+        let protected = try storage.payloadURL(for: records[1])
+        try FileManager.default.removeItem(at: protected)
+        try FileManager.default.createDirectory(at: protected, withIntermediateDirectories: false)
+        let child = protected.appendingPathComponent("do-not-delete.txt")
+        try Data("keep".utf8).write(to: child)
+
+        let result = await store.deleteImages(records)
+        XCTAssertEqual(result.deleted, 2)
+        XCTAssertEqual(result.skipped, 0)
+        XCTAssertEqual(result.failures.count, 1)
+        XCTAssertTrue(result.failures[0].contains("protected.png"))
+        XCTAssertEqual(store.records, [records[1]])
+        XCTAssertEqual(try storage.loadRecords(), [records[1]])
+        XCTAssertEqual(try String(contentsOf: child, encoding: .utf8), "keep")
+        XCTAssertNotNil(store.errorMessage)
+        XCTAssertFalse(store.deletingLocalImages)
+        XCTAssertNil(store.localImageDeletionMessage)
     }
 }
