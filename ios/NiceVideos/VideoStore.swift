@@ -554,8 +554,12 @@ final class VideoStore: NSObject, ObservableObject, URLSessionDownloadDelegate {
             next[index].message = nil
             next[index].retryingMissingDownload = nil
             next[index].downloadedAt = Date()
+            // A remote source may only be cleaned after its local receipt is
+            // durable. A manifest failure retains bytes without deletion rights.
+            try disk.saveRecords(next)
             progress[record.id] = 1
         } catch {
+            next[index].remoteDeletionProof = nil
             next[index].failTransfer(error.localizedDescription)
         }
         records = next

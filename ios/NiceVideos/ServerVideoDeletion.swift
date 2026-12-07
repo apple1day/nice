@@ -48,6 +48,9 @@ extension VideoStore {
         guard server == selectedServer, serverConnectionID == selectedGeneration else {
             throw ClientError("服务器已切换，已停止删除。")
         }
+        if record(for: video)?.state == .downloading {
+            throw ClientError("视频已开始下载，已停止删除服务器源文件。")
+        }
         if let snapshot = downloadedRecord {
             guard let current = record(for: video), current.taskToken == snapshot.taskToken,
                   current.video == snapshot.video, current.server == snapshot.server,
