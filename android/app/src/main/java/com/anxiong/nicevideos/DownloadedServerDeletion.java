@@ -173,7 +173,7 @@ final class DownloadedServerDeletion {
                 String expectedDigest = ServerVideos.verifiedContentDigest(plan.server, item.movie);
                 if (!hasVerifiedLocalCopy(library, item, expectedDigest, stillCurrent) || !active(stillCurrent)) {
                     result.skipped++;
-                    if (result.reason.isEmpty()) result.reason = item.movie.name + "：本地副本的内容或版本无法核验，远端文件已保留。";
+                    if (active(stillCurrent) && result.reason.isEmpty()) result.reason = item.movie.name + "：本地副本的内容或版本无法核验，远端文件已保留。";
                     continue;
                 }
                 // Never exchange the confirmed/downloaded version for a freshly listed one.
