@@ -1,6 +1,18 @@
 # Nice 视频 · Android
 
-## Android 1.3.14（26）与 APK 更新
+## Android 1.3.15（27）：视频版本与远程清理
+
+视频下载记录保存发起系统下载时的服务器 `version`，并把该版本作为精确的 `If-Match` 条件交给 DownloadManager。同名同大小的新版本会另存一份，不再复用旧副本。普通直链、旧版记录及旧下载任务不会被补写版本，也不能作为删除服务器原片的依据；现有文件仍可播放和在本机管理。
+
+「一键删除已下载视频」和「一键下载然后删除远程视频」只使用原下载版本。每次删除前重新核对目录版本，再对原下载地址发出带原版本 `If-Match` 和 `X-Nice-Video-Verify: sha256` 的 HEAD。客户端要求 HTTP 200、精确 ETag、`X-Nice-Video-Version: 1`、原文件长度及 `X-Nice-Video-SHA256` 内容摘要，随后流式读取本机副本并比对 SHA-256。读取前后核对设备、inode、大小、纳秒修改/变更时间和下载任务，发送 DELETE 前还会重新打开同一系统下载核验。公开文件即使在系统完成下载后、App 首次检查前被同大小改写，也不能触发远端清理。
+
+验证通过后才发送带原版本 `If-Match` 的 DELETE。服务端同名文件更新会返回 412 并保留新文件；只有 HTTP 200、能力头及回执中的文件名和版本全部符合原下载，才计入删除成功。版本是服务器文件世代的标识，并非内容 SHA-256；内容摘要按清理请求现场计算，不能用目录版本代替，也不缓存为以后清理的授权。普通列表与下载不预先读取整个文件计算摘要。每次清理会在服务器和本机分别完整读取影片，增加磁盘 I/O 和等待时间，但本机使用固定 256 KiB 缓冲区，适用于大文件；摘要请求和删除请求各允许等待 300 秒。
+
+从请求摘要到 DELETE 返回或失败，片库只保护当前处理的影片；其他页面或新打开的 Activity 也不能删除、移除记录、重试覆盖或迁移这部本机副本。切换服务器或停止界面任务不会提前解除已发出请求的保护，其他影片仍可管理。
+
+这套流程需要配套更新 `videos/` 服务。Android 系统 DownloadManager 不开放实际下载响应 ETag，本机保存的是新发起的条件 GET 请求凭据；该请求和首次观察到的文件属性本身都不能证明当前公开文件的内容。旧服务不提供摘要或不能严格校验原版本时，客户端保留远端并提示更新服务，不回退到按文件名删除。Android 8.0（API 26）不提供纳秒文件时间，自动清理保守跳过；Android 8.1 及以上具备相应本地文件校验。下载、离线播放和本机删除继续可用。公开下载首次检查发现 HTML、JSON 等非视频内容时，标记失败并保留该公共文件供用户核对；此类文件不具有远端清理资格。
+
+## APK 更新
 
 当前源码版本由 [`version.properties`](./version.properties) 统一管理。Gradle、APK 校验、分发文件名和本机更新工具读取同一份版本信息。
 
@@ -8,9 +20,9 @@
 
 | 渠道 | 安装包 | 应用标识 | 更新对象 |
 | --- | --- | --- | --- |
-| downloads | `NiceVideos-Android-1.3.14.apk` | `com.anxiong.nicevideos.mobile.downloads` | 已安装的「Nice 视频·下载」；必须使用原 Downloads 签名 |
-| mobile | `NiceVideos-Android-1.3.14-Mobile.apk` | `com.anxiong.nicevideos.mobile` | 原版「Nice 视频」；必须使用原 Mobile 签名 |
-| preview | `NiceVideos-Android-1.3.14-Preview.apk` | `com.anxiong.nicevideos.vr.preview` | 独立预览安装，不是上面两个正式包的覆盖更新 |
+| downloads | `NiceVideos-Android-1.3.15.apk` | `com.anxiong.nicevideos.mobile.downloads` | 已安装的「Nice 视频·下载」；必须使用原 Downloads 签名 |
+| mobile | `NiceVideos-Android-1.3.15-Mobile.apk` | `com.anxiong.nicevideos.mobile` | 原版「Nice 视频」；必须使用原 Mobile 签名 |
+| preview | `NiceVideos-Android-1.3.15-Preview.apk` | `com.anxiong.nicevideos.vr.preview` | 独立预览安装，不是上面两个正式包的覆盖更新 |
 
 CI 优先使用已配置的 Downloads 签名，其次使用原 Mobile 签名。两组签名均未配置时只生成明确标记的 Preview；不会创建新证书冒充旧应用更新。Preview 的临时调试签名也不保证能覆盖以前的 Preview。正式更新在打包时校验实际 APK 包名、版本号和签名，使用对应已发布旧包做 Android 15 `adb install -r` 升级检查，不会通过重签旧包来模拟兼容。
 
@@ -22,7 +34,7 @@ CI 优先使用已配置的 Downloads 签名，其次使用原 Mobile 签名。�
 
 ## Android 1.3.13（25）开发版
 
-「服务器 → 一键下载然后删除远程视频」立即启动本次列表的串行下载：完成一部、持久化下载记录并核验本机文件及当前服务器片单后才删除对应原片，随后处理下一部。已完成的匹配副本可直接进入核验；失败或无法核验的项目保留远端。点击「停止下载并删除」停止后续自动删除，已经交给 Android 的系统下载可以继续；退出 App 后需要重新点击才能继续自动清理。删除使用现有接口，文件名和字节数核验不是内容哈希校验，避免同时替换服务器文件。安装包需以本次构建产物为准。
+「服务器 → 一键下载然后删除远程视频」立即启动本次列表的串行下载：完成一部、持久化下载记录并核验本机文件及当前服务器片单后才删除对应原片，随后处理下一部。已完成的匹配副本可直接进入核验；失败或无法核验的项目保留远端。点击「停止下载并删除」停止后续自动删除，已经交给 Android 的系统下载可以继续；退出 App 后需要重新点击才能继续自动清理。当前源码已升级为上述版本条件清理协议；早期 1.3.13 安装包只有文件名和字节数核验，应更新客户端和服务后使用远程清理。安装包需以本次构建产物为准。
 
 ## Android 1.3.12（24）
 
@@ -77,7 +89,7 @@ Android 1.3.0（版本号 6），适用于 Android 8.0 及以上手机和平板�
 
 ## 先导出到手机公共存储
 
-**已经安装 83 KB 的 1.0 原版（`com.anxiong.nicevideos`）时**，使用 [经典版导出说明](./CLASSIC_EXPORT.md) 和 `python3 android/tools/export_classic.py`。该工具从原安装复制已完成的视频并校验内容，Mac 也可使用文档中的双击启动包。1.0.1 导出 APK 作为历史兼容包保留；当前版本和更新渠道仍以上面的 1.3.14 构建说明为准。
+**已经安装 83 KB 的 1.0 原版（`com.anxiong.nicevideos`）时**，使用 [经典版导出说明](./CLASSIC_EXPORT.md) 和 `python3 android/tools/export_classic.py`。该工具从原安装复制已完成的视频并校验内容，Mac 也可使用文档中的双击启动包。1.0.1 导出 APK 作为历史兼容包保留；当前版本和更新渠道仍以上面的 1.3.15 构建说明为准。
 
 **已经安装仓库的 1.2.0，有旧下载时请先保留它。** 在 Mac 上连接手机或平板，授权 USB 调试，确认已安装 Python 3.8+ 和 Android 平台工具（`adb devices` 显示设备状态为 `device`）。在本分支仓库根目录运行：
 
@@ -175,7 +187,7 @@ export PATH="$ANDROID_HOME/platform-tools:$PATH"
 bash android/build-apk.sh preview
 ```
 
-验证后的文件位于 `android/app/build/distributions/1.3.14-preview/`。脚本会运行单元测试，再核对真实 APK 版本和签名，生成版本化 APK、`release.json` 与 `SHA256SUMS`。它不会将历史 APK 改名后作为新版。
+验证后的文件位于 `android/app/build/distributions/1.3.15-preview/`。脚本会运行单元测试，再核对真实 APK 版本和签名，生成版本化 APK、`release.json` 与 `SHA256SUMS`。它不会将历史 APK 改名后作为新版。
 
 要生成可以覆盖「Nice 视频·下载」的更新包，使用原 Downloads 的 PKCS12 签名文件（alias 为 `nice-mobile`）：
 
@@ -214,7 +226,7 @@ NICE_MOBILE_RECOVERY_FILE="/path/to/NiceVideos-Mobile-Recovery.tar.age" \
   bash 更新安装包.command "$HOME/.ssh/id_ed25519"
 ```
 
-脚本先验证 metadata、payload 内容和原包名，再使用本机私钥解封已有签名备份。输出文件名随 payload 版本生成，例如 `NiceVideos-Android-1.3.14-Update.apk`，并检查原始签名指纹及 APK 内容。没有对应备份时会明确停止；不同内容的同名文件也不会被覆盖。私钥和解封后的 keystore 不需要提交到 Git。
+脚本先验证 metadata、payload 内容和原包名，再使用本机私钥解封已有签名备份。输出文件名随 payload 版本生成，例如 `NiceVideos-Android-1.3.15-Update.apk`，并检查原始签名指纹及 APK 内容。没有对应备份时会明确停止；不同内容的同名文件也不会被覆盖。私钥和解封后的 keystore 不需要提交到 Git。
 
 ### 测试
 

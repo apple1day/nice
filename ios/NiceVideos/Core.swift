@@ -14,14 +14,24 @@ struct Video: Codable, Identifiable, Hashable {
     let contentType: String
     let url: String // Kept for compatibility with the API; never used for playback.
     let downloadUrl: String
+    let version: String?
     var id: String { name }
     var fileExtension: String { (name as NSString).pathExtension.lowercased() }
     var isHLS: Bool { fileExtension == "m3u8" || contentType.lowercased().contains("mpegurl") }
     var supportsOffline: Bool { OfflineMediaPolicy.supports(name: name, size: size, contentType: contentType) }
     var sizeLabel: String { ByteCountFormatter.string(fromByteCount: size, countStyle: .file) }
+    init(name: String, size: Int64, contentType: String, url: String, downloadUrl: String, version: String? = nil) {
+        self.name = name
+        self.size = size
+        self.contentType = contentType
+        self.url = url
+        self.downloadUrl = downloadUrl
+        self.version = version
+    }
     func storageID(server: URL) -> String {
-        // Keep the v1 identity so existing downloads and positions survive the upgrade.
-        let identity = server.absoluteString + "\n" + name + "\n" + String(size)
+        // Preserve old downloads/positions at their v1 identity; new generations
+        // get a separate record and cannot inherit a same-name local download.
+        let identity = server.absoluteString + "\n" + name + "\n" + String(size) + (version.map { "\n" + $0 } ?? "")
         return SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 }
@@ -77,6 +87,7 @@ struct DownloadRecord: Codable, Identifiable, Equatable {
     // Relative to Documents/下载. A missing key identifies the private v1 layout.
     var publicFileName: String?
     var watched: Bool?
+    var remoteDeletionProof: DownloadedVideoProof?
     var isFavorite: Bool { favorite == true }
     var hasWatched: Bool { watched == true }
     var taskToken: String { id + "|" + attempt }
@@ -93,6 +104,7 @@ struct DownloadRecord: Codable, Identifiable, Equatable {
         downloadedAt = nil
         publicFileName = LocalStorage.suggestedFileName(for: video)
         watched = false
+        remoteDeletionProof = nil
     }
 }
 struct DownloadManifest: Codable {
@@ -386,22 +398,39 @@ final class LocalStorage {
             throw ClientError("下载文件大小与列表不一致。请刷新列表后重试，可能是视频已更换或下载不完整。")
         }
     }
-    func finish(temp: URL, response: URLResponse?, record: DownloadRecord) throws {
+    @discardableResult
+    func finish(temp: URL, response: URLResponse?, record: DownloadRecord) throws -> DownloadedVideoProof? {
         let attrs = try fm.attributesOfItem(atPath: temp.path)
         let bytes = (attrs[.size] as? NSNumber)?.int64Value ?? -1
         try Self.validateDownload(response: response, actualSize: bytes, expectedSize: record.video.size)
+        let version = try VideoVersionPolicy.downloadedVersion(response: response, record: record)
         try OfflineMediaPolicy.rejectTextPayload(at: temp)
         let file = try destination(for: record)
         try ensureMediaDirectory()
         // Apply protection before publication. Never replace a file the user
         // moved into the reserved path while the background transfer was active.
         try fm.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: temp.path)
+        let beforeMove = version == nil ? nil : try DownloadedVideoFileIdentity(at: temp)
         // URLSession owns `temp`: move it synchronously before its delegate returns.
         try fm.moveItem(at: temp, to: file)
         // Only old builds wrote partial downloads to this private location.
         let partial = legacyFile(for: record)
         if (try? LocalRemovalTransaction.itemType(at: partial)) == .typeRegular {
             try? fm.removeItem(at: partial)
+        }
+        guard let version, let beforeMove else { return nil }
+        let installed = try DownloadedVideoFileIdentity(at: file)
+        guard installed.isSameFileAfterMove(as: beforeMove) else {
+            throw ClientError("下载文件安装期间已变化，不能作为远程清理凭据。")
+        }
+        return DownloadedVideoProof(version: version, file: installed)
+    }
+
+    func verifyRemoteDeletionCopy(for record: DownloadRecord) throws {
+        guard record.state == .complete, record.hasRemoteDeletionProof,
+              let proof = record.remoteDeletionProof, let file = verifiedFile(for: record),
+              try DownloadedVideoFileIdentity(at: file) == proof.file else {
+            throw ClientError("本地视频缺失、内容已变化或没有下载版本凭据，已保留服务器视频。")
         }
     }
     private func legacyFile(for record: DownloadRecord) -> URL {

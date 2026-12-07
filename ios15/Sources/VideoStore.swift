@@ -28,7 +28,7 @@ import Foundation
         var complete = Set<String>()
         var bytes = supportedBytes
         for (name, item) in local {
-            if let entry = byFilename[name], entry.video.size == item.size {
+            if let entry = byFilename[name], entry.matches(item) {
                 complete.insert(name)
                 bytes -= item.size
             }
@@ -41,7 +41,7 @@ import Foundation
 
     func record(_ item: LocalVideo) {
         guard let entry = byFilename[item.name] else { return }
-        if item.size == entry.video.size {
+        if entry.matches(item) {
             guard !downloadedNames.contains(item.name) else { return }
             pendingBytes -= item.size
             downloadedNames.insert(item.name)
@@ -200,10 +200,10 @@ private enum MediaBatchItem {
 }
 
 private enum RemoteMediaItem {
-    case video(CatalogEntry), image(StoredFile)
+    case video(VideoRemoteDeletionSnapshot), image(StoredFile)
     var title: String {
         switch self {
-        case .video(let entry): return "视频：" + entry.video.name
+        case .video(let snapshot): return "视频：" + snapshot.entry.video.name
         case .image(let record): return "图片：" + record.file.name
         }
     }
@@ -388,14 +388,9 @@ private enum RemoteMediaItem {
             record(existing)
             return
         }
-        let route = entry.video.downloadUrl
-        guard route.hasPrefix("/api/"), let url = URL(string: route, relativeTo: base)?.absoluteURL,
-              url.scheme == base.scheme, url.host == base.host, url.port == base.port,
-              url.user == nil, url.password == nil, url.fragment == nil else { throw Failure(message: "下载地址无效") }
-        var request = URLRequest(url: url)
-        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        let request = try VideoVersionPolicy.downloadRequest(entry, base: base)
         let (temp, response) = try await transport.download(for: request, expectedSize: entry.video.size, progress: { _ in })
-        guard response.url == url else {
+        guard response.url == request.url else {
             try? FileManager.default.removeItem(at: temp)
             throw Failure(message: "下载响应地址无效")
         }
@@ -488,23 +483,14 @@ private enum RemoteMediaItem {
         marks.toggle(current)
     }
 
-    private func remoteDeleteRequest(_ video: Video, base: URL) throws -> URLRequest {
-        let route = "/api/download/"
-        guard video.downloadUrl.hasPrefix(route) else { throw Failure(message: "下载路径不符合删除接口") }
-        let encoded = String(video.downloadUrl.dropFirst(route.count))
-        guard !encoded.isEmpty, !encoded.contains("/"), !encoded.contains("?"), !encoded.contains("#"),
-              encoded.removingPercentEncoding == video.name, video.name != ".", video.name != "..",
-              !video.name.contains("/"), let url = URL(string: "/api/videos/" + encoded, relativeTo: base)?.absoluteURL,
-              url.scheme == base.scheme, url.host == base.host, url.port == base.port else {
-            throw Failure(message: "删除地址无效")
+    var downloadedVideoSnapshots: [VideoRemoteDeletionSnapshot] {
+        catalog.entries.compactMap { entry in
+            guard let local = library.byName[entry.filename] else { return nil }
+            return VideoRemoteDeletionSnapshot(entry: entry, local: local)
         }
-        var request = URLRequest(url: url)
-        request.httpMethod = "DELETE"
-        request.timeoutInterval = 15
-        return request
     }
 
-    func deleteDownloadedRemote(confirmedNames: Set<String>, confirmedImages: [StoredFile] = [], confirmedBase: URL? = nil, confirmedConnection: UUID? = nil) async {
+    func deleteDownloadedRemote(confirmedVideos: [VideoRemoteDeletionSnapshot] = [], confirmedImages: [StoredFile] = [], confirmedBase: URL? = nil, confirmedConnection: UUID? = nil) async {
         guard begin(.deleteRemote) else { return }
         defer { finish() }
         guard let owner = fileLibrary.beginMediaBatch() else { activity.message = fileLibrary.message; return }
@@ -516,9 +502,8 @@ private enum RemoteMediaItem {
                 throw Failure(message: "服务器或确认信息已变化，请重新确认需要删除的视频和图片")
             }
             let token = catalogToken
-            let videos = catalog.entries.filter {
-                confirmedNames.contains($0.filename) && catalog.downloadedNames.contains($0.filename)
-            }
+            var seenVideos = Set<String>()
+            let videos = confirmedVideos.filter { seenVideos.insert($0.entry.filename).inserted }
             var seenImages = Set<String>()
             let images = confirmedImages.filter { $0.file.isImage && seenImages.insert($0.id).inserted }
             let queue = videos.map(RemoteMediaItem.video) + images.map(RemoteMediaItem.image)
@@ -527,22 +512,40 @@ private enum RemoteMediaItem {
             var processed = 0
             var skipped = 0
             var failures: [String] = []
+            var skippedReasons: [String] = []
             deletions: for item in queue {
                 if shouldStopBatch(base: base) || confirmedConnection != fileLibrary.connectionID { skipped += queue.count - processed; break }
                 activity.current = item.title
                 do {
                     switch item {
-                    case .video(let entry):
-                        let request = try remoteDeleteRequest(entry.video, base: base)
-                        guard try await files.verified(entry) else { skipped += 1; processed += 1; continue }
+                    case .video(let snapshot):
+                        let entry = snapshot.entry
+                        guard catalogBase == base, catalog.contains(entry), library.byName[entry.filename] == snapshot.local,
+                              snapshot.local.downloadReceipt?.matches(entry, local: snapshot.local) == true else {
+                            skipped += 1; processed += 1
+                            skippedReasons.append(entry.video.name + "：视频版本或本地下载凭据已变化，保留服务器文件。")
+                            continue
+                        }
+                        let preflight = try VideoVersionPolicy.preflightRequest(snapshot, base: base)
+                        let (_, preflightResponse) = try await transport.data(for: preflight)
+                        try VideoVersionPolicy.validatePreflight(preflightResponse, request: preflight)
+                        guard try await files.verified(snapshot) else {
+                            skipped += 1; processed += 1
+                            skippedReasons.append(entry.video.name + "：本地下载副本已变化，保留服务器文件。")
+                            continue
+                        }
                         guard !shouldStopBatch(base: base), catalogToken == token, confirmedConnection == fileLibrary.connectionID else {
                             skipped += queue.count - processed
                             break deletions
                         }
-                        let (_, response) = try await transport.data(for: request)
-                        guard response.url == request.url, (200..<300).contains(response.statusCode) else {
-                            throw Failure(message: "删除视频失败（HTTP \(response.statusCode)）")
+                        guard catalog.contains(entry), library.byName[entry.filename] == snapshot.local else {
+                            skipped += 1; processed += 1
+                            skippedReasons.append(entry.video.name + "：确认后本地副本或视频列表已变化，保留服务器文件。")
+                            continue
                         }
+                        let request = try VideoVersionPolicy.deleteRequest(snapshot, base: base)
+                        let (data, response) = try await transport.data(for: request)
+                        try VideoVersionPolicy.validateDeletion(data, response: response, request: request, name: entry.video.name)
                         deletedVideos.insert(entry.filename)
                     case .image(let record):
                         guard record.file.size > 0, record.file.version != nil, record.server == base.absoluteString,
@@ -563,7 +566,7 @@ private enum RemoteMediaItem {
                 _ = await reconcileFiles()
                 await fileLibrary.scan()
             }
-            activity.message = (["远程删除成功：视频 \(deletedVideos.count) 个、图片 \(deletedImages) 个；跳过 \(skipped) 个，失败 \(failures.count) 个。本地副本保留。"] + failures).joined(separator: "\n")
+            activity.message = (["远程删除成功：视频 \(deletedVideos.count) 个、图片 \(deletedImages) 个；跳过 \(skipped) 个，失败 \(failures.count) 个。本地副本保留。"] + skippedReasons + failures).joined(separator: "\n")
         } catch { activity.message = error.localizedDescription }
     }
 

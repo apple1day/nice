@@ -34,14 +34,19 @@ field_tests=(
 )
 case "${1:-all}" in
   all|vr-motion) bash Tests/generate-fixtures.sh; bash setup.sh ;;
+  video-version) bash setup.sh ;;
   remaining-after-vr) test -d NiceVideos.xcworkspace && test -s Tests/Fixtures/vr8k-main10-hev1.mp4 ;;
-  *) echo "Usage: $0 [all|vr-motion|remaining-after-vr]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [all|vr-motion|remaining-after-vr|video-version]" >&2; exit 2 ;;
 esac
 set -- "${1:-all}"
 case "$1" in
   vr-motion) set -- "${field_tests[@]/#/-only-testing:}" ;;
   remaining-after-vr) set -- "${field_tests[@]/#/-skip-testing:}" ;;
   all) set -- ;;
+  video-version) set -- -only-testing:NiceVideosTests/VideoVersionPolicyTests \
+    -only-testing:NiceVideosTests/DownloadedServerDeletionTests \
+    -only-testing:NiceVideosTests/ServerVideoDeletionTests \
+    -only-testing:NiceVideosTests/CoreTests ;;
 esac
 DEVICE_ID="${DEVICE_ID:-$(xcrun simctl list devices available -j | python3 -c '
 import json, sys

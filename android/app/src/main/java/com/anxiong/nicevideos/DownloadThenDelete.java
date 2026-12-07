@@ -18,8 +18,8 @@ final class DownloadThenDelete {
 
     private VideoLibrary.Entry find(ServerVideos.Movie movie) {
         for (VideoLibrary.Entry e : library.all()) {
-            if (!e.direct && e.downloaded() && movie.url.equals(e.source)
-                    && movie.name.equals(e.name) && movie.bytes == e.bytes) return e;
+            if (!e.direct && e.downloaded() && VideoLibrary.sameDownload(movie, e)
+                    && movie.name.equals(e.name)) return e;
         }
         return null;
     }
@@ -52,6 +52,7 @@ final class DownloadThenDelete {
                         latest.error = VideoLibrary.FAILED.equals(transfer.state) ? transfer.label : "";
                         if (VideoLibrary.READY.equals(transfer.state)) {
                             latest.bytes = transfer.bytes;
+                            latest.localIdentity = transfer.localIdentity;
                             if (!transfer.publicUri.isEmpty()) latest.publicUri = transfer.publicUri;
                             if (!transfer.disk.isEmpty()) latest.disk = transfer.disk;
                         }
@@ -75,7 +76,7 @@ final class DownloadThenDelete {
             if (!active(current)) break;
             ServerVideos.Movie movie = movies.get(i);
             String prefix = (i + 1) + "/" + movies.size() + " · 已删除 " + deleted + " 部 · " + movie.name;
-            if (!movie.supportsOffline() || movie.direct
+            if (!movie.supportsOffline() || movie.direct || !movie.hasVersion()
                     || !movie.url.equals(ServerVideos.downloadEndpoint(base, movie.name))) { skipped++; continue; }
             try {
                 progress.changed(prefix + " · 正在准备下载", false);
@@ -89,7 +90,7 @@ final class DownloadThenDelete {
                 deleted += result.deleted;
                 skipped += result.skipped;
                 failed += result.failed;
-                if (result.failed > 0 && firstError.isEmpty()) firstError = movie.name + "：远端删除失败";
+                if (!result.reason().isEmpty() && firstError.isEmpty()) firstError = result.reason();
                 progress.changed("已删除 " + deleted + " 部，跳过 " + skipped + " 部，失败 " + failed + " 部。", result.deleted > 0);
             } catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();

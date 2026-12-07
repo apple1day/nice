@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Exercise the published 1.2.0 debug APK and the backup helper on a disposable CI emulator.
-set -euo pipefail
+set -Eeuo pipefail
 [[ "${GITHUB_ACTIONS:-}" == true && "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]] || exit 2
 package=com.anxiong.nicevideos.vr.preview
 old_dir="/sdcard/Android/data/$package/files/Movies"
@@ -23,6 +23,7 @@ assert_remote_file() {
   command="cat '$remote'"
   if [[ "$owner" == app ]]; then command="run-as $package $command"; fi
   capture="$work/device-copy.bin"
+  printf 'Checking remote bytes: %s (%s)\n' "$remote" "$owner"
   adb shell -T "$command" > "$capture"
   if ! cmp "$expected" "$capture"; then
     printf 'Binary mismatch reading %s (%s)\n' "$remote" "$owner" >&2

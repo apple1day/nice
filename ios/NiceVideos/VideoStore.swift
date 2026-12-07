@@ -15,6 +15,7 @@ final class VideoStore: NSObject, ObservableObject, URLSessionDownloadDelegate {
     static let sessionID = (Bundle.main.bundleIdentifier ?? "com.anxiong.nicevideos") + ".downloads.v1"
     @Published private(set) var server: String
     @Published private(set) var servers: [String]
+    private(set) var serverConnectionID = UUID()
     @Published private(set) var videos: [Video] = []
     @Published private(set) var records: [DownloadRecord] = [] {
         didSet { rebuildRecordCache() }
@@ -39,6 +40,8 @@ final class VideoStore: NSObject, ObservableObject, URLSessionDownloadDelegate {
     private var queuedCompatibleCopy: PickedVideoFile?
     private var catalogs: [String: [Video]] = [:]
     private var active: [String: URLSessionDownloadTask] = [:]
+    // Protect the verified local copy across network suspension and page changes.
+    private var remoteDeletionLeases: [String: UUID] = [:]
     private var lastProgress: [String: Date] = [:]
     private var refreshTask: Task<Void, Never>?
     private var refreshID = UUID()
@@ -157,6 +160,7 @@ final class VideoStore: NSObject, ObservableObject, URLSessionDownloadDelegate {
         refreshID = UUID()
         loading = false
         server = ""
+        serverConnectionID = UUID()
         defaults.removeObject(forKey: "server")
         videos = []
         catalogNotice = nil
@@ -176,6 +180,7 @@ final class VideoStore: NSObject, ObservableObject, URLSessionDownloadDelegate {
             refreshTask?.cancel()
             refreshID = UUID()
             server = normalized
+            serverConnectionID = UUID()
             defaults.set(server, forKey: "server")
             videos = catalogs[server] ?? []
             catalogNotice = nil
@@ -249,10 +254,13 @@ final class VideoStore: NSObject, ObservableObject, URLSessionDownloadDelegate {
         guard !restoring else { throw ClientError("正在恢复下载任务；本地播放不受影响。") }
         guard let disk = disk else { throw ClientError("本地存储不可用，无法开始下载。") }
         guard video.supportsOffline else { throw OfflineMediaPolicy.Failure.unsupported }
+        let id = video.storageID(server: base)
+        guard remoteDeletionLeases[id] == nil else {
+            throw ClientError("正在清理此视频的远程原片，请等操作结束后再重新下载。")
+        }
         try disk.recoverRemovals(records: records) { id in
             defaults.removeObject(forKey: "position." + id)
         }
-        let id = video.storageID(server: base)
         let existing = recordsByID[id]
         var retryingMissing = false
         if let existing = existing {
@@ -272,9 +280,8 @@ final class VideoStore: NSObject, ObservableObject, URLSessionDownloadDelegate {
         guard !isPlaybackProtected(id) else {
             throw ClientError("请先关闭正在播放的视频，再重新下载。")
         }
-        var request = URLRequest(url: try ServerAddress.endpoint(video.downloadUrl, on: base))
+        var request = try VideoVersionPolicy.downloadRequest(for: video, server: base)
         request.allowsCellularAccess = defaults.bool(forKey: "allowCellular")
-        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         var record = DownloadRecord(video: video, server: base)
         record.publicFileName = existing?.publicFileName
         record.publicFileName = try disk.availableFileName(for: record, among: records)
@@ -547,13 +554,17 @@ final class VideoStore: NSObject, ObservableObject, URLSessionDownloadDelegate {
                 next[index] = record
                 try disk.saveRecords(next)
             }
-            try disk.finish(temp: location, response: downloadTask.response, record: record)
+            next[index].remoteDeletionProof = try disk.finish(temp: location, response: downloadTask.response, record: record)
             next[index].state = .complete
             next[index].message = nil
             next[index].retryingMissingDownload = nil
             next[index].downloadedAt = Date()
+            // A remote source may only be cleaned after its local receipt is
+            // durable. A manifest failure retains bytes without deletion rights.
+            try disk.saveRecords(next)
             progress[record.id] = 1
         } catch {
+            next[index].remoteDeletionProof = nil
             next[index].failTransfer(error.localizedDescription)
         }
         records = next
@@ -576,6 +587,32 @@ final class VideoStore: NSObject, ObservableObject, URLSessionDownloadDelegate {
         let completion = backgroundCompletion
         backgroundCompletion = nil
         completion?()
+    }
+
+    func verifyRemoteDeletionCopy(_ record: DownloadRecord) throws {
+        guard let disk else { throw ClientError("本地存储不可用，已保留服务器视频。") }
+        try disk.verifyRemoteDeletionCopy(for: record)
+    }
+
+    func protectRemoteDeletionCopy(_ snapshot: DownloadRecord) throws -> UUID {
+        guard remoteDeletionLeases[snapshot.id] == nil else {
+            throw ClientError("此视频正在清理远程原片，请等待当前操作完成。")
+        }
+        guard let current = recordsByID[snapshot.id], current.state == .complete,
+              current.taskToken == snapshot.taskToken, current.video == snapshot.video,
+              current.server == snapshot.server, current.publicFileName == snapshot.publicFileName,
+              current.remoteDeletionProof == snapshot.remoteDeletionProof else {
+            throw ClientError("下载记录已变化，已保留服务器视频。")
+        }
+        try verifyRemoteDeletionCopy(current)
+        let lease = UUID()
+        remoteDeletionLeases[snapshot.id] = lease
+        return lease
+    }
+
+    func releaseRemoteDeletionCopy(_ id: String, lease: UUID) {
+        guard remoteDeletionLeases[id] == lease else { return }
+        remoteDeletionLeases.removeValue(forKey: id)
     }
 }
 
@@ -697,6 +734,9 @@ extension VideoStore {
         return outcome
     }
     private func deleteLocally(_ record: DownloadRecord, saving next: [DownloadRecord]) throws -> String? {
+        guard remoteDeletionLeases[record.id] == nil else {
+            throw ClientError("正在清理此视频的远程原片，本机副本已保护。请等操作结束后再删除。")
+        }
         guard !isPlaybackProtected(record.id) else {
             throw ClientError("此视频仍在播放，请先关闭播放器后重试。")
         }

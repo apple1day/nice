@@ -36,6 +36,7 @@ struct ServerCatalogView: View {
     @State private var confirmAll = false
     @State private var pendingServerDeletion: Video?
     @State private var pendingServerDeletionServer = ""
+    @State private var pendingServerDeletionGeneration: UUID?
     @State private var deletingServerNames = Set<String>()
     @State private var deletingDownloaded = false
     @State private var downloadedDeletionResult: DownloadedServerDeletionResult?
@@ -55,7 +56,7 @@ struct ServerCatalogView: View {
     }
 
     private var downloadedPlan: DownloadedServerDeletionPlan {
-        DownloadedServerDeletionPlan(server: store.server, videos: store.videos, records: store.completed)
+        DownloadedServerDeletionPlan(server: store.server, generation: store.serverConnectionID, videos: store.videos, records: store.completed)
     }
 
     private var deletingFromServer: Bool { deletingDownloaded || !deletingServerNames.isEmpty }
@@ -145,6 +146,7 @@ struct ServerCatalogView: View {
                         } else {
                             Button(role: .destructive) {
                                 pendingServerDeletionServer = store.server
+                                pendingServerDeletionGeneration = store.serverConnectionID
                                 pendingServerDeletion = video
                             } label: {
                                 Label("删除", systemImage: "trash")
@@ -201,8 +203,12 @@ struct ServerCatalogView: View {
     private var downloadedDeletionSection: some View {
         let plan = downloadedPlan
         return Section {
-            Text("点击后立即开始清理当前服务器中已经完整下载到手机的视频，只删除服务器源文件，保留手机本地副本。未完成下载或本地文件缺失的项目不会删除。")
+            Text("清理已完整下载且版本一致的服务器视频，保留手机本地副本。缺少版本凭据、同名视频已更新或本地文件已变化时会保留服务器文件。")
                 .font(.footnote).foregroundStyle(.secondary)
+            if plan.unverifiedCount > 0 {
+                Text("\(plan.unverifiedCount) 个副本无法确认与当前远程版本一致。更新视频服务、刷新列表并重新下载后才可清理远程源文件。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             Button(role: .destructive) {
                 deleteDownloadedFromServer(plan)
             } label: {
@@ -211,7 +217,7 @@ struct ServerCatalogView: View {
             .disabled(plan.records.isEmpty || store.restoring || store.loading || deletingFromServer)
             .accessibilityIdentifier("deleteDownloadedServerVideosButton")
             if deletingDownloaded {
-                ProgressView("正在删除服务器视频，请勿重复操作")
+                ProgressView("正在核验并清理服务器视频，大文件可能需要较长时间")
             }
             if let result = downloadedDeletionResult {
                 Text(result.summary).font(.footnote)
@@ -252,8 +258,9 @@ struct ServerCatalogView: View {
 
     private func deleteFromServer(_ video: Video) {
         let selectedServer = pendingServerDeletionServer
+        let selectedGeneration = pendingServerDeletionGeneration
         pendingServerDeletion = nil
-        guard store.server == selectedServer, !deletingDownloaded else {
+        guard store.server == selectedServer, store.serverConnectionID == selectedGeneration, !deletingDownloaded else {
             store.errorMessage = "服务器已切换或正在批量清理，请重新确认删除。"
             return
         }
@@ -265,7 +272,7 @@ struct ServerCatalogView: View {
                 return
             }
             do {
-                try await store.deleteServerVideo(video, expectedServer: selectedServer)
+                try await store.deleteServerVideo(video, expectedServer: selectedServer, expectedGeneration: selectedGeneration)
             } catch {
                 store.errorMessage = error.localizedDescription
             }

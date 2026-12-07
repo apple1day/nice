@@ -51,6 +51,7 @@ final class LegacyDownloadMigration {
     // Keep large-file I/O off the catalog lock. Multiple activity instances may share a process.
     boolean migrate(String id) throws IOException {
         synchronized (WORKER) {
+            library.requireLocalMutationAllowed(id);
             VideoLibrary.Entry old = library.find(id);
             if (!needsMigration(old)) return false;
             File source = library.file(old);
@@ -84,6 +85,7 @@ final class LegacyDownloadMigration {
             }
 
             synchronized (VideoLibrary.class) {
+                library.requireLocalMutationAllowed(id);
                 VideoLibrary.Entry latest = library.find(id);
                 if (!needsMigration(latest) || !tx.matchesOriginal(latest)) {
                     discardUnpublished(id, tx);
@@ -128,6 +130,7 @@ final class LegacyDownloadMigration {
     }
 
     private void recover(String id) throws IOException {
+        library.requireLocalMutationAllowed(id);
         Transaction tx = read(id);
         VideoLibrary.Entry e = library.find(id);
         if (e == null || !e.publicDownload || !tx.target.toString().equals(e.publicUri)) {
@@ -144,6 +147,7 @@ final class LegacyDownloadMigration {
             restore = !targetExists || !matches(source, tx.target);
         }
         synchronized (VideoLibrary.class) {
+            library.requireLocalMutationAllowed(id);
             VideoLibrary.Entry current = library.find(id);
             if (current == null || !current.publicDownload || !e.publicUri.equals(current.publicUri)) return;
             if (restore) {
