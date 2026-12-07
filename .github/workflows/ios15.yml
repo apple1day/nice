@@ -3,6 +3,8 @@ on:
   pull_request:
     paths:
       - 'ios15/**'
+      - 'ios/NiceVideos/PhotoGallery.swift'
+      - 'ios/NiceVideos/BatchSelection.swift'
       - 'videos/file_downloads*.go'
       - 'ios/Branding/nice-logo.webp'
       - 'ios/tools/render_app_icon.swift'
@@ -15,6 +17,8 @@ on:
     branches: [main]
     paths:
       - 'ios15/**'
+      - 'ios/NiceVideos/PhotoGallery.swift'
+      - 'ios/NiceVideos/BatchSelection.swift'
       - 'videos/file_downloads*.go'
       - 'ios/Branding/nice-logo.webp'
       - 'ios/tools/render_app_icon.swift'

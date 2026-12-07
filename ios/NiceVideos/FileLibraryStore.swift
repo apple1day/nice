@@ -1,6 +1,15 @@
 import Foundation
 import Combine
 
+struct LocalImageDeletionResult {
+    var deleted = 0
+    var skipped = 0
+    var failures: [String] = []
+    var summary: String {
+        "本地图片删除完成：已删除 \(deleted) 张，跳过 \(skipped) 张，失败 \(failures.count) 张。服务器原图保留。"
+    }
+}
+
 // Main-queue confined, including the URLSession delegate queue (Swift 5 mode).
 // File transfers intentionally use a foreground session. Interrupted transfers
 // have durable retryable records; they are never advertised as completed files.
@@ -19,6 +28,8 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
     @Published private(set) var queuedImageCount = 0
     @Published private(set) var deletingRemote = false
     @Published private(set) var remoteDeletionMessage: String?
+    @Published private(set) var deletingLocalImages = false
+    @Published private(set) var localImageDeletionMessage: String?
     @Published var errorMessage: String?
     @Published var notice: String?
     private var disk: FileLibraryStorage?
@@ -162,6 +173,7 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
     }
 
     @discardableResult private func start(_ file: LibraryFile, from source: URL) throws -> Bool {
+        guard !deletingLocalImages else { throw ClientError("正在批量删除本地图片，请稍后再下载。") }
         guard !deletingRemote else { throw ClientError("正在核验并删除远程图片，请稍后再下载。") }
         guard let disk = disk else { throw ClientError(storageMessage ?? "本地文件存储不可用。") }
         let url = try FileLibraryPolicy.downloadURL(for: file, server: source)
@@ -198,7 +210,7 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
     var hasActiveTransfers: Bool { !active.isEmpty }
 
     func downloadImages(_ files: [LibraryFile]) {
-        guard !deletingRemote, !imageBatchRunning else { return }
+        guard !deletingRemote, !deletingLocalImages, !imageBatchRunning else { return }
         do {
             let source = try ServerAddress.normalize(server)
             let available = Set(catalog)
@@ -270,7 +282,7 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
     }
 
     @MainActor func deleteDownloadedRemoteImages(_ plan: FileRemoteDeletionPlan) async {
-        guard !deletingRemote else { return }
+        guard !deletingRemote, !deletingLocalImages else { return }
         guard !hasActiveTransfers, !imageBatchRunning else {
             errorMessage = "请等待文件下载完成，再清理远程已下载图片。"
             return
@@ -331,11 +343,66 @@ final class FileLibraryStore: NSObject, ObservableObject, URLSessionDownloadDele
     }
 
     @discardableResult func delete(_ record: LibraryFileRecord) -> Bool {
+        guard !deletingLocalImages else {
+            errorMessage = "正在批量删除本地图片，请等待完成。"
+            return false
+        }
+        return removeLocalRecord(record)
+    }
+
+    /// Confirmation owns these exact download attempts. A retry or a newly
+    /// downloaded file with the same name must never inherit that permission.
+    @MainActor func deleteImages(_ snapshots: [LibraryFileRecord]) async -> LocalImageDeletionResult {
+        var result = LocalImageDeletionResult()
+        guard !deletingLocalImages, !deletingRemote, !imageBatchRunning, !hasActiveTransfers else {
+            result.failures = ["请等待当前文件任务完成，再批量删除本地图片。"]
+            errorMessage = result.failures.first
+            return result
+        }
+        var seen = Set<String>()
+        let candidates = snapshots.filter { seen.insert($0.taskToken).inserted }
+        guard !candidates.isEmpty else { return result }
+        deletingLocalImages = true
+        errorMessage = nil
+        defer {
+            deletingLocalImages = false
+            localImageDeletionMessage = nil
+        }
+        for (offset, snapshot) in candidates.enumerated() {
+            if Task.isCancelled {
+                result.skipped += candidates.count - offset
+                break
+            }
+            localImageDeletionMessage = "正在删除本地图片 \(offset + 1)/\(candidates.count)"
+            guard snapshot.file.isImage, snapshot.state == .complete,
+                  let current = recordsByID[snapshot.id], current.taskToken == snapshot.taskToken,
+                  current.state == .complete else {
+                result.skipped += 1
+                continue
+            }
+            if removeLocalRecord(snapshot) { result.deleted += 1 }
+            else {
+                result.failures.append("\(snapshot.file.name)：\(errorMessage ?? "删除失败，记录已保留。")")
+                errorMessage = nil
+            }
+            // Let progress, cancellation, and other main-queue work run between
+            // the existing recoverable, per-file removal transactions.
+            await Task.yield()
+        }
+        notice = result.summary
+        if !result.failures.isEmpty { errorMessage = result.failures.joined(separator: "\n") }
+        return result
+    }
+
+    private func removeLocalRecord(_ record: LibraryFileRecord) -> Bool {
         guard !deletingRemote else {
             errorMessage = "正在核验并删除远程图片，请稍后再删除本地副本。"
             return false
         }
-        guard let disk = disk else { return false }
+        guard let disk = disk else {
+            errorMessage = storageMessage ?? "本地文件存储不可用。"
+            return false
+        }
         guard let current = records.first(where: { $0.taskToken == record.taskToken }) else {
             errorMessage = "此文件的下载记录已变化，请关闭旧提示并重新确认删除。"
             return false
