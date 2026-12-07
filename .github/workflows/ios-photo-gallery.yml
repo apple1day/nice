@@ -1,0 +1,91 @@
+name: iOS photo gallery
+
+on:
+  pull_request:
+    paths:
+      - 'ios/NiceVideos/FileLibrary*.swift'
+      - 'ios/NiceVideos/PhotoGallery.swift'
+      - 'ios/NiceVideos/BatchSelection.swift'
+      - 'ios/Tests/FileLibraryTests.swift'
+      - 'ios/Tests/FileRemoteDeletionTests.swift'
+      - 'ios/Tests/PhotoGalleryTests.swift'
+      - 'ios/UITests/FileLibraryUITests.swift'
+      - 'ios/project.yml'
+      - '.github/workflows/ios-photo-gallery.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'ios/NiceVideos/FileLibrary*.swift'
+      - 'ios/NiceVideos/PhotoGallery.swift'
+      - 'ios/NiceVideos/BatchSelection.swift'
+      - 'ios/Tests/FileLibraryTests.swift'
+      - 'ios/Tests/FileRemoteDeletionTests.swift'
+      - 'ios/Tests/PhotoGalleryTests.swift'
+      - 'ios/UITests/FileLibraryUITests.swift'
+      - 'ios/project.yml'
+      - '.github/workflows/ios-photo-gallery.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-photo-gallery-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gallery:
+    name: Photo gallery regressions
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare Xcode workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tool in xcodegen cocoapods; do
+            brew list "$tool" >/dev/null 2>&1 || brew install "$tool"
+          done
+          bash ios/setup.sh
+      - name: Test image storage, remote cleanup and gallery interactions
+        shell: bash
+        run: |
+          set -euo pipefail
+          gallery_device_id="$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          for devices in json.load(sys.stdin)["devices"].values():
+              for device in devices:
+                  if device.get("isAvailable") and "iPhone" in device["name"]:
+                      print(device["udid"])
+                      sys.exit(0)
+          sys.exit("No available iPhone simulator runtime was found.")
+          ')"
+          # These tests generate their own image/file fixtures at runtime.
+          # The full playback workflow continues to own video fixture generation.
+          if ! xcodebuild \
+            -workspace ios/NiceVideos.xcworkspace \
+            -scheme NiceVideos \
+            -destination "platform=iOS Simulator,id=$gallery_device_id" \
+            -derivedDataPath "$RUNNER_TEMP/PhotoGalleryDerivedData" \
+            -resultBundlePath ios/gallery-tests.xcresult \
+            -parallel-testing-enabled NO \
+            -only-testing:NiceVideosTests/FileLibraryTests \
+            -only-testing:NiceVideosTests/FileRemoteDeletionTests \
+            -only-testing:NiceVideosTests/PhotoGalleryTests \
+            -only-testing:NiceVideosUITests/FileLibraryUITests \
+            CODE_SIGNING_ALLOWED=NO test > ios/gallery-tests.log 2>&1; then
+            grep -nE 'error:|Failing tests:|threw error|Test Case.*failed|Testing failed' ios/gallery-tests.log || true
+            tail -n 120 ios/gallery-tests.log
+            exit 1
+          fi
+          grep -E 'Test Suite .* (passed|failed)|Executed [0-9]+ tests|Test Case.*passed' ios/gallery-tests.log | tail -n 60 || true
+          tail -n 100 ios/gallery-tests.log
+      - name: Save gallery test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-photo-gallery-results
+          path: |
+            ios/gallery-tests.log
+            ios/gallery-tests.xcresult
+            ios/Podfile.lock

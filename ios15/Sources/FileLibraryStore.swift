@@ -187,6 +187,17 @@ final class URLSessionMediaTransport: MediaTransport {
     }
 }
 
+struct LocalImageDeletionResult {
+    var deleted = Set<String>()
+    var skipped = 0
+    var failures: [String] = []
+
+    var summary: String {
+        (["已删除本地图片 \(deleted.count) 张，跳过 \(skipped) 张，失败 \(failures.count) 张。服务器原图保留。"] + failures)
+            .joined(separator: "\n")
+    }
+}
+
 @MainActor final class FileLibraryStore: ObservableObject {
     @Published private(set) var catalog: [LibraryFile] = [] {
         didSet { catalogByName = Dictionary(uniqueKeysWithValues: catalog.map { ($0.name, $0) }) }
@@ -207,6 +218,9 @@ final class URLSessionMediaTransport: MediaTransport {
     @Published private(set) var batchProcessed = 0
     @Published private(set) var batchFailed = 0
     @Published private(set) var deletingRemote = false
+    @Published private(set) var deletingLocalImages = false
+    @Published private(set) var localDeleteProcessed = 0
+    @Published private(set) var localDeleteTotal = 0
     @Published private(set) var remoteNotice = ""
     @Published private(set) var connectionID = UUID()
 
@@ -541,23 +555,80 @@ final class URLSessionMediaTransport: MediaTransport {
     }
 
     func remove(_ record: StoredFile) async -> Bool {
-        guard !batchLocked, installingToken == nil, activeID != record.id, !deletingIDs.contains(record.id) else {
+        await remove(record, batch: nil)
+    }
+
+    private func remove(_ record: StoredFile, batch owner: UUID?) async -> Bool {
+        guard (!batchLocked || (owner != nil && owner == batchToken)), installingToken == nil,
+              activeID != record.id, !deletingIDs.contains(record.id) else {
             message = "任务进行中，暂不能删除本地文件"
             return false
         }
         deletingIDs.insert(record.id)
         defer { deletingIDs.remove(record.id); resumeRefreshIfNeeded() }
+        if owner == nil, !(await scan()) { return false }
+        guard localByID[record.id] == record else {
+            message = "此文件已经删除或重新下载，请重新选择后再删除"
+            return false
+        }
         do {
             try await storage.remove(record)
             storageRevision += 1
-            await scan()
+            local.removeAll { $0 == record }
+            // A batch scans once at the end, instead of rescanning the whole
+            // folder after every image. The storage transaction remains per file.
+            if owner == nil { await scan() }
             message = "已删除本地文件，服务器文件保留"
             return true
         } catch { message = error.localizedDescription; return false }
     }
 
+    func removeImages(_ snapshot: [StoredFile]) async -> LocalImageDeletionResult {
+        var result = LocalImageDeletionResult()
+        guard !snapshot.isEmpty else { return result }
+        guard let owner = beginMediaBatch() else {
+            result.failures = ["文件任务进行中，请稍后重新确认删除。"]
+            return result
+        }
+        deletingLocalImages = true
+        localDeleteProcessed = 0
+        var seen = Set<String>()
+        let records = snapshot.filter { seen.insert($0.id).inserted }
+        localDeleteTotal = records.count
+        defer {
+            deletingLocalImages = false
+            endMediaBatch(owner)
+        }
+        // Reconcile external file changes before comparing the confirmation
+        // snapshot. A replacement with the same name has a new installationID.
+        guard await scan() else {
+            result.failures = ["本地文件读取失败，未执行删除：" + message]
+            message = result.summary
+            return result
+        }
+        for (offset, record) in records.enumerated() {
+            if Task.isCancelled {
+                result.skipped += records.count - offset
+                break
+            }
+            if !record.file.isImage || localByID[record.id] != record {
+                result.skipped += 1
+            } else if await remove(record, batch: owner) {
+                result.deleted.insert(record.id + "|" + record.installationID.uuidString)
+            } else {
+                result.failures.append(record.file.name + "：" + message)
+            }
+            localDeleteProcessed += 1
+        }
+        await scan()
+        message = result.summary
+        return result
+    }
+
     func imageURL(_ record: StoredFile) async throws -> URL {
-        guard record.file.isImage else { throw FileFailure(message: "此文件不提供预览") }
+        guard record.file.isImage, localByID[record.id] == record else {
+            throw FileFailure(message: "图片已删除或重新下载，请返回列表后重新打开")
+        }
         return try await storage.localURL(record)
     }
 

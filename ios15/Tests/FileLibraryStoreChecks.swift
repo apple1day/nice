@@ -104,6 +104,37 @@ private actor PausedStorage: FileLibraryStoring {
     }
 }
 
+private actor PhotoDeletionStorage: FileLibraryStoring {
+    let disk: FileStorage
+    private var continuation: CheckedContinuation<Void, Never>?
+    private(set) var removalStarted = false
+    private(set) var calls: [String] = []
+
+    init(disk: FileStorage) { self.disk = disk }
+    func scan() async throws -> [StoredFile] { try await disk.scan() }
+    func localURL(_ record: StoredFile) async throws -> URL { try await disk.localURL(record) }
+    func remoteImageDeleteRequest(_ record: StoredFile, server base: URL) async throws -> URLRequest {
+        try await disk.remoteImageDeleteRequest(record, server: base)
+    }
+    func install(_ temporary: URL, response: HTTPURLResponse, file: LibraryFile,
+                 server base: URL, installationID: UUID) async throws -> StoredFile {
+        try await disk.install(temporary, response: response, file: file, server: base, installationID: installationID)
+    }
+    func remove(_ record: StoredFile) async throws {
+        calls.append(record.file.name)
+        if record.file.name == "failure.png" { throw FileFailure(message: "simulated protected image") }
+        await withCheckedContinuation {
+            continuation = $0
+            removalStarted = true
+        }
+        try await disk.remove(record)
+    }
+    func releaseRemoval() {
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
 @main @MainActor struct FileLibraryStoreChecks {
     private static let serverA = URL(string: "http://a.example.test:8106/")!
     private static let serverB = URL(string: "http://b.example.test:8106/")!
@@ -135,7 +166,80 @@ private actor PausedStorage: FileLibraryStoring {
         try await cancellationDuringInstall(root: root, switchServer: false, failInstall: false)
         try await cancellationDuringInstall(root: root, switchServer: true, failInstall: false)
         try await cancellationDuringInstall(root: root, switchServer: false, failInstall: true)
+        try await photoDeletionUsesConfirmedInstallations(root: root)
+        try await photoDeletionKeepsFailuresAndReservesBatch(root: root)
         print("FileLibraryStoreChecks passed")
+    }
+
+    private static func installPhotoFixture(_ file: LibraryFile, disk: FileStorage, root: URL) async throws -> StoredFile {
+        let temporary = root.appendingPathComponent("photo-staging-" + UUID().uuidString)
+        try Data([1, 2, 3, 4]).write(to: temporary)
+        let url = try FilePolicy.downloadURL(file, server: serverA)
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                       headerFields: ["Content-Length": "4"])!
+        return try await disk.install(temporary, response: response, file: file,
+                                      server: serverA, installationID: UUID())
+    }
+
+    private static func photoDeletionUsesConfirmedInstallations(root: URL) async throws {
+        let disk = FileStorage(folder: root.appendingPathComponent("PhotoSnapshots"))
+        let removed = try await installPhotoFixture(file("selected.png"), disk: disk, root: root)
+        let old = try await installPhotoFixture(file("replacement.png"), disk: disk, root: root)
+        let text = LibraryFile(name: "keep.txt", size: 4, contentType: "text/plain",
+                               downloadUrl: "/api/file-download/keep.txt", kind: "file")
+        let document = try await installPhotoFixture(text, disk: disk, root: root)
+        let store = FileLibraryStore(storage: disk)
+        await store.scan()
+        let replacement = try await installPhotoFixture(file("replacement.png"), disk: disk, root: root)
+        // The model has not seen this new installation yet. Confirmation must
+        // reconcile before removing anything, then compare full identity.
+        try expect(!(await store.remove(old)), "single stale image deletion is not reported as success")
+        let result = await store.removeImages([removed, old, document, removed])
+        try expect(result.deleted == [removed.id + "|" + removed.installationID.uuidString],
+                   "batch deletes each selected image once")
+        try expect(result.skipped == 2 && result.failures.isEmpty,
+                   "changed installations and ordinary files are skipped")
+        try expect(Set(store.local.map(\.id)) == Set([replacement.id, document.id]),
+                   "newly downloaded replacement and ordinary file survive")
+        let replacementURL = try await disk.localURL(replacement)
+        try expect(FileManager.default.fileExists(atPath: replacementURL.path), "replacement remains available on disk")
+        try expect(!store.busy && !store.deletingLocalImages && store.localDeleteProcessed == 3,
+                   "batch publishes completion and releases its operation lock")
+        do {
+            _ = try await store.imageURL(old)
+            throw FileFailure(message: "old image preview unexpectedly opened a replacement")
+        } catch let failure as FileFailure {
+            try expect(failure.message.contains("重新下载"), "old preview is rejected with a useful message")
+        }
+    }
+
+    private static func photoDeletionKeepsFailuresAndReservesBatch(root: URL) async throws {
+        let disk = FileStorage(folder: root.appendingPathComponent("PhotoFailures"))
+        let selected = try await installPhotoFixture(file("selected.png"), disk: disk, root: root)
+        let failure = try await installPhotoFixture(file("failure.png"), disk: disk, root: root)
+        let storage = PhotoDeletionStorage(disk: disk)
+        let store = FileLibraryStore(storage: storage)
+        await store.scan()
+        let removal = Task { await store.removeImages([selected, failure]) }
+        try await eventually("image deletion reaches the storage actor") { await storage.removalStarted }
+        try expect(store.busy && store.batchLocked && store.deletingLocalImages,
+                   "image deletion reserves the shared video/file batch gate")
+        let rejectedSingle = await store.remove(failure)
+        try expect(store.beginMediaBatch() == nil && !rejectedSingle,
+                   "a repeated deletion or media batch cannot race the active batch")
+        let duplicate = await store.removeImages([selected])
+        try expect(duplicate.deleted.isEmpty && !duplicate.failures.isEmpty,
+                   "a duplicate confirmation cannot start another storage mutation")
+        await storage.releaseRemoval()
+        let result = await removal.value
+        try expect(result.deleted.count == 1 && result.skipped == 0 && result.failures.count == 1,
+                   "partial failure counts only committed removals")
+        try expect(store.local == [failure] && store.message.contains("失败 1"),
+                   "the failed image and its retryable record remain visible")
+        try expect(await storage.calls == ["selected.png", "failure.png"],
+                   "conflicting attempts never reach storage")
+        try expect(!store.batchLocked && !store.deletingLocalImages && store.canStartMediaBatch,
+                   "partial failures release the lock for later work")
     }
 
     private static func cancellationRestoresRefresh(root: URL) async throws {
