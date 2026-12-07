@@ -40,7 +40,7 @@ final class PhotoGalleryTests: XCTestCase {
         let first = try await PhotoImagePipeline.shared.load(url: url, identity: identity,
                                                             maximumPixelSize: 80, cache: true)
         try XCTUnwrap(image(.blue).pngData()).write(to: url)
-        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1234)], atPath: url.path)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1234)], ofItemAtPath: url.path)
         let second = try await PhotoImagePipeline.shared.load(url: url, identity: identity,
                                                              maximumPixelSize: 80, cache: true)
         XCTAssertNotEqual(first.image.pngData(), second.image.pngData())
