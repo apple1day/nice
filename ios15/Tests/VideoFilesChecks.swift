@@ -57,6 +57,12 @@ struct VideoFilesChecks {
 
         let replacement = Data(repeating: 0x01, count: 24)
         try replacement.write(to: temporary)
+        let occupiedInstall = try? await files.install(temporary, response: ok, entry: entry)
+        try expect(occupiedInstall == nil && (try? Data(contentsOf: item.url)) == binary,
+                   "an occupied download path is never overwritten even by a valid same-size download")
+        let existingBeforeRetry = try await files.scan()[0]
+        try expect(await files.remove([existingBeforeRetry]) == [existingBeforeRetry], "only an explicit local removal frees an occupied path")
+        try replacement.write(to: temporary)
         let changed = try await files.install(temporary, response: ok, entry: entry)
         try expect(changed.url == item.url && changed.size == item.size && changed.identity != item.identity
                    && (try? Data(contentsOf: item.url)) == replacement, "valid replacement gets a fresh identity")
@@ -117,13 +123,25 @@ struct VideoFilesChecks {
         let changed = Video(name: video.name, size: video.size, contentType: video.contentType,
                             downloadUrl: video.downloadUrl, version: String(repeating: "b", count: 64))
         let next = try await files.catalog(data: JSONEncoder().encode(["videos": [changed]]), base: base)[0]
-        try expect(next.filename == entry.filename && !next.matches(installed), "legacy disk identity is stable while remote version matching is strict")
+        try expect(next.filename != entry.filename && !next.matches(installed), "different remote versions receive separate local file paths")
         try expect(try await files.existing(next) == nil && VideoRemoteDeletionSnapshot(entry: next, local: installed) == nil,
                    "a catalog refresh never lends a newer version to old local bytes")
         try Data(repeating: 0x81, count: 24).write(to: temporary)
         let badReplacement = try? await files.install(temporary, response: response, entry: next)
         try expect(badReplacement == nil && (try? Data(contentsOf: installed.url)) == bytes,
                    "response version mismatch preserves the previous local copy")
+
+        let secondBytes = Data(repeating: 0x81, count: 24)
+        let secondResponse = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+            headerFields: ["Content-Type": "video/mp4", "ETag": "\"" + changed.version! + "\"", "X-Nice-Video-Version": "1"])!
+        try secondBytes.write(to: temporary)
+        let second = try await files.install(temporary, response: secondResponse, entry: next)
+        try expect(second.url != installed.url && (try? Data(contentsOf: installed.url)) == bytes
+                   && (try? Data(contentsOf: second.url)) == secondBytes,
+                   "same-name same-size generations coexist with both original byte sequences preserved")
+        let localCopies = try await files.scan()
+        try expect(localCopies.count == 2 && localCopies.contains(installed) && localCopies.contains(second),
+                   "both video generations remain visible in the local library")
 
         let oldDate = try fm.attributesOfItem(atPath: installed.url.path)[.modificationDate] as! Date
         try Data(repeating: 0x82, count: 24).write(to: installed.url)
@@ -132,20 +150,22 @@ struct VideoFilesChecks {
         let existingEdited = try await files.existing(entry)
         try expect(!editedIsVerified && existingEdited == nil,
                    "in-place same-length edits with restored mtime still lose provenance through ctime")
-        let edited = try await files.scan()[0]
+        let edited = try await files.scan().first(where: { $0.url == installed.url })!
         let editedPlayback = try await files.playbackURL(edited)
         try expect(edited.downloadReceipt == nil && editedPlayback == edited.url,
                    "modified local files stay playable without authorizing remote cleanup")
 
+        try expect(await files.remove([edited]) == [edited], "explicit local deletion permits a same-version retry")
         try bytes.write(to: temporary)
         _ = try await files.install(temporary, response: response, entry: entry)
         let index = folder.appendingPathComponent(".nice-video-downloads.json")
         try Data("not a receipt".utf8).write(to: index)
         let corrupt = VideoFiles(folder: folder)
-        let recovered = try await corrupt.scan()[0]
+        let recovered = try await corrupt.scan().first(where: { $0.url == installed.url })!
         try expect(recovered.downloadReceipt == nil && VideoRemoteDeletionSnapshot(entry: entry, local: recovered) == nil,
                    "a corrupt provenance index fails closed without hiding local video")
 
+        try expect(await corrupt.remove([recovered]) == [recovered], "index-failure fixture explicitly removes its old local copy")
         try fm.removeItem(at: index)
         try fm.createDirectory(at: index, withIntermediateDirectories: false)
         try bytes.write(to: temporary)

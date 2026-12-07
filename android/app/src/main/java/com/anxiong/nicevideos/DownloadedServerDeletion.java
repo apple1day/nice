@@ -86,7 +86,7 @@ final class DownloadedServerDeletion {
         try {
             VideoLibrary.Entry current = library.find(item.id);
             if (!item.sameAttempt(current) || !library.atRecordedLocation(current)) return false;
-            try (ParcelFileDescriptor fd = library.openMovie(current)) {
+            try (ParcelFileDescriptor fd = library.openRemoteDeletionCopy(current)) {
                 return OsConstants.S_ISREG(Os.fstat(fd.getFileDescriptor()).st_mode)
                         && item.localIdentity.equals(VideoLibrary.localIdentity(fd))
                         && fd.getStatSize() == item.movie.bytes

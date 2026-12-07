@@ -47,6 +47,11 @@ private actor StubMediaTransport: MediaTransport {
         downloads[url.absoluteString] = Reply(status: 500, body: old.body, type: old.type, version: old.version)
     }
 
+    func replaceVideoBytes(_ url: URL, with data: Data) {
+        let old = downloads[url.absoluteString]!
+        downloads[url.absoluteString] = Reply(status: old.status, body: data, type: old.type, version: old.version)
+    }
+
     func rejectDelete(_ url: URL, status: Int) {
         replies["DELETE " + url.absoluteString] = Reply(status: status, body: Data(), type: "application/json")
     }
@@ -511,9 +516,10 @@ struct MediaBatchChecks {
         try expect(legacy.store.catalog.pendingCount == 1 && legacy.store.library.items == [oldLocal],
                    "a versioned catalog does not relabel a legacy same-name same-size local video")
         await legacy.store.downloadAll()
-        try expect(legacy.store.downloadedVideoSnapshots.count == 1
-                   && legacy.store.library.items[0].identity != oldLocal.identity,
-                   "an explicit new download is required to establish version evidence")
+        let upgraded = legacy.store.downloadedVideoSnapshots
+        try expect(upgraded.count == 1 && legacy.store.library.items.count == 2 && legacy.store.library.items.contains(oldLocal)
+                   && upgraded[0].local.url != oldLocal.url && (try? Data(contentsOf: oldLocal.url)) == Data(repeating: 0x80, count: Int(video.size)),
+                   "a versioned download creates its own file and receipt while preserving the legacy copy")
     }
 
     private static func checkStaleVideoConfirmations() async throws {
@@ -528,6 +534,8 @@ struct MediaBatchChecks {
                                 downloadUrl: video.downloadUrl, version: String(repeating: "b", count: 64))
         // The remote path changes without refreshing the app's catalog.
         try await fixture.transport.configure(base: fixture.base, videos: [replacement], files: [])
+        let newBytes = Data(repeating: 0x83, count: Int(video.size))
+        await fixture.transport.replaceVideoBytes(fixture.base.appendingPathComponent("api/download/clip.mp4"), with: newBytes)
         await store.deleteDownloadedRemote(confirmedVideos: original, confirmedBase: fixture.base,
                                            confirmedConnection: connection)
         let preflights = await fixture.transport.dataRequests.filter { $0.httpMethod == "HEAD" }
@@ -551,6 +559,11 @@ struct MediaBatchChecks {
         let current = store.downloadedVideoSnapshots
         try expect(current.count == 1 && current[0].local.downloadReceipt?.installationID != original[0].local.downloadReceipt?.installationID,
                    "replacement download creates a new installation snapshot")
+        try expect(store.library.items.count == 2 && store.library.items.contains(original[0].local)
+                   && current[0].local.url != original[0].local.url
+                   && (try? Data(contentsOf: original[0].local.url)) == Data(repeating: 0x80, count: Int(video.size))
+                   && (try? Data(contentsOf: current[0].local.url)) == newBytes,
+                   "batch downloading a same-name same-size new version preserves both A and B with their original bytes")
         await store.deleteDownloadedRemote(confirmedVideos: original, confirmedBase: fixture.base,
                                            confirmedConnection: store.fileLibrary.connectionID)
         try expect(await fixture.transport.deletes().isEmpty,

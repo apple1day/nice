@@ -242,8 +242,11 @@ actor VideoFiles {
         var names = Set<String>()
         return videos.compactMap { video in
             guard names.insert(video.name).inserted else { return nil }
-            // Keep the on-disk identity used by previous releases and their saved deletion marks.
+            // Preserve legacy filenames/marks. Every versioned generation gets
+            // its own file so downloading a replacement never destroys an older
+            // local copy, even when the remote name and byte count are identical.
             let key = base.absoluteString + "\n" + video.name + "\n" + String(video.size)
+                + (video.version.map { "\n" + $0 } ?? "")
             var hex: [UInt8] = []
             hex.reserveCapacity(16)
             for byte in SHA256.hash(data: Data(key.utf8)).prefix(8) {
@@ -304,12 +307,16 @@ actor VideoFiles {
         }
         try prepareFolder()
         let target = folder.appendingPathComponent(entry.filename, isDirectory: false)
-        if let old = try metadata(at: target), old.st_mode & mode_t(S_IFMT) != mode_t(S_IFREG) {
-            throw Failure(message: "同名位置不是普通文件")
-        }
         // URLSession's temporary file and Documents are on the app's data volume.
-        // Rename atomically publishes the completed file, including when replacing a partial copy.
-        guard Darwin.rename(temporary.path, target.path) == 0 else { throw posixError() }
+        // RENAME_EXCL publishes atomically without replacing a file that arrived
+        // after the catalog or even after the last local scan. Never sacrifice
+        // the user's existing file to obtain a fresh remote-deletion receipt.
+        guard Darwin.renamex_np(temporary.path, target.path, UInt32(RENAME_EXCL)) == 0 else {
+            if errno == EEXIST {
+                throw Failure(message: "下载位置已有本地文件，已保留原文件；请先在本地视频中核实并移走或删除后重试")
+            }
+            throw posixError()
+        }
         guard let installed = try metadata(at: target), installed.st_size == info.st_size,
               installed.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
               LocalVideoIdentity(installed).isSameFileAfterMove(as: LocalVideoIdentity(info)) else {

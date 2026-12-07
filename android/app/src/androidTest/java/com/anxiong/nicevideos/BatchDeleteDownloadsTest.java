@@ -146,6 +146,7 @@ public final class BatchDeleteDownloadsTest {
         values.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/NiceVideos/");
         values.put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4");
         values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+        values.put(MediaStore.MediaColumns.IS_PENDING, 1);
         Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
         assertNotNull(uri);
         publicRows.add(uri);
@@ -153,6 +154,9 @@ public final class BatchDeleteDownloadsTest {
             assertNotNull(out);
             out.write(content);
         }
+        ContentValues published = new ContentValues();
+        published.put(MediaStore.MediaColumns.IS_PENDING, 0);
+        assertEquals(1, resolver.update(uri, published, null, null));
         return uri;
     }
 
@@ -214,8 +218,24 @@ public final class BatchDeleteDownloadsTest {
             Uri movedUri = Uri.parse(moved.publicUri);
             ContentValues changes = new ContentValues();
             changes.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/");
+            changes.put(MediaStore.MediaColumns.DISPLAY_NAME, "relocated-" + moved.name);
             assertEquals(1, resolver.update(movedUri, changes, null, null));
+            try (Cursor row = resolver.query(movedUri,
+                    new String[]{MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.DISPLAY_NAME},
+                    null, null, null)) {
+                assertNotNull(row);
+                assertTrue(row.moveToFirst());
+                assertEquals("Download/", row.getString(0));
+                assertEquals("relocated-" + moved.name, row.getString(1));
+            }
+            assertFalse(library.atRecordedLocation(moved));
+            assertArrayEquals("Fixture move must preserve the original before replacement",
+                    original, bytes(resolver.openInputStream(movedUri)));
             Uri replacement = insertPublic(moved.name, other);
+            assertNotEquals("The replacement must be a separate MediaStore file",
+                    movedUri.getLastPathSegment(), replacement.getLastPathSegment());
+            assertArrayEquals("Creating a fixture replacement must not overwrite the moved file",
+                    original, bytes(resolver.openInputStream(movedUri)));
 
             CountDownLatch finished = new CountDownLatch(1);
             ins.runOnMainSync(() -> {

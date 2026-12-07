@@ -40,7 +40,9 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import static org.junit.Assert.*;
 
 @RunWith(AndroidJUnit4.class)
@@ -186,11 +188,42 @@ public final class ServerDownloadTest {
     }
 
     private static void await(String reason, int seconds, BooleanSupplier condition) {
+        await(reason, seconds, condition, () -> "");
+    }
+
+    private static void await(String reason, int seconds, BooleanSupplier condition, Supplier<String> diagnostics) {
         long deadline = SystemClock.elapsedRealtime() + seconds * 1000L;
         while (!condition.getAsBoolean()) {
-            if (SystemClock.elapsedRealtime() >= deadline) fail(reason);
+            if (SystemClock.elapsedRealtime() >= deadline) fail(reason + diagnostics.get());
             SystemClock.sleep(100);
         }
+    }
+
+    private static String visibleText(View view) {
+        StringBuilder result = new StringBuilder();
+        if (view instanceof TextView) result.append(((TextView)view).getText()).append('\n');
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup)view;
+            for (int i = 0; i < group.getChildCount(); i++) result.append(visibleText(group.getChildAt(i)));
+        }
+        return result.toString();
+    }
+
+    private static String transferDiagnostics(ActivityScenario<MainActivity> app, VideoLibrary library, LocalServer server) {
+        StringBuilder details = new StringBuilder("\nHTTP events: ").append(server.transferEvents)
+                .append("\nHTTP failure: ").append(server.failure);
+        for (VideoLibrary.Entry entry : library.all()) {
+            if (!entry.source.startsWith(server.address() + "/")) continue;
+            details.append("\n").append(entry.name).append(" state=").append(entry.state)
+                    .append(" error=").append(entry.error).append(" proof=").append(entry.localIdentity);
+            try (android.os.ParcelFileDescriptor fd = library.openRemoteDeletionCopy(entry)) {
+                details.append(" current=").append(VideoLibrary.localIdentity(fd))
+                        .append(" locationMatches=").append(library.atRecordedLocation(entry));
+            } catch (IOException ex) { details.append(" openError=").append(ex.getMessage()); }
+        }
+        AtomicReference<String> visible = new AtomicReference<>("");
+        app.onActivity(activity -> visible.set(visibleText(activity.getWindow().getDecorView())));
+        return details.append("\nUI: ").append(visible.get()).toString();
     }
 
     @Test public void defaultAddressAndPreviouslySavedAddressSurviveReopening() {
@@ -406,7 +439,8 @@ public final class ServerDownloadTest {
             try (ActivityScenario<MainActivity> app = ActivityScenario.launch(MainActivity.class)) {
                 click(app, "服务器");
                 click(app, "一键下载然后删除远程视频");
-                await("Both originals should be deleted", 90, () -> server.deletes.size() == 2);
+                await("Both originals should be deleted", 90, () -> server.deletes.size() == 2,
+                        () -> transferDiagnostics(app, library, server));
                 assertEquals(Arrays.asList("GET " + NAME, "DELETE " + NAME,
                         "GET " + REMOTE_ONLY, "DELETE " + REMOTE_ONLY), server.transferEvents);
                 for (VideoLibrary.Entry e : library.all()) {

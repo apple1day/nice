@@ -275,6 +275,16 @@ final class VideoLibrary {
         throw new IOException("本机副本大小不符或文件已移除。");
     }
 
+    ParcelFileDescriptor openRemoteDeletionCopy(Entry e) throws IOException {
+        if (!e.publicDownload) return openMovie(e);
+        if (e.job < 0) throw new IOException("原系统下载任务已移除，无法核验远程清理凭据。");
+        // The proof was captured from this job's descriptor. MediaStore may expose
+        // the same file through a different FUSE device/inode, so switching to its
+        // URI would compare unrelated filesystem identities. Playback can still
+        // use MediaStore to follow renames; source cleanup keeps the original job.
+        return manager().openDownloadedFile(e.job);
+    }
+
     boolean missingPublicFile(Entry e) {
         String storage = Environment.getExternalStorageState();
         if (!e.publicDownload || !READY.equals(e.state)
@@ -530,7 +540,8 @@ final class VideoLibrary {
                         if (fd != null && fd.getStatSize() > 0) t.publicUri = location;
                     } catch (IOException | SecurityException ignored) {}
                 }
-                try (ParcelFileDescriptor fd = openDownload(e)) {
+                try (ParcelFileDescriptor fd = ServerVideos.validVersion(e.remoteVersion)
+                        ? openRemoteDeletionCopy(e) : openDownload(e)) {
                     String before = localIdentity(fd);
                     long size = fd.getStatSize();
                     String mime = c.getString(c.getColumnIndexOrThrow(DownloadManager.COLUMN_MEDIA_TYPE));

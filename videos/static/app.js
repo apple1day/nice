@@ -25,7 +25,23 @@ const downloadAllBtn = document.getElementById('downloadAllBtn');
 
 let videos = [];
 let currentWatchIndex = -1;
+// Keep the selected generation even when a catalog refresh replaces the array.
+// An index alone can silently turn a playing A into a deletion request for B.
+let currentWatchVideo = null;
 let packing = false;
+
+function videoSnapshot(video) {
+  return Object.freeze({ ...video });
+}
+
+function sameVideoVersion(left, right) {
+  return !!left && !!right && left.name === right.name && left.size === right.size &&
+    left.version === right.version && left.downloadUrl === right.downloadUrl;
+}
+
+function videoIndex(video) {
+  return videos.findIndex(item => sameVideoVersion(item, video));
+}
 
 function fmtTime(iso) {
   if (!iso) return '未知时间';
@@ -51,12 +67,16 @@ function showToast(msg) {
 async function loadVideos() {
   try {
     const res = await fetch('/api/videos');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
     videos = data.videos || [];
+    currentWatchIndex = videoIndex(currentWatchVideo);
     render();
     renderWatchList();
+    return true;
   } catch (e) {
     showToast('加载视频失败: ' + e.message);
+    return false;
   }
 }
 
@@ -94,16 +114,9 @@ function render() {
       // 后端会记录下载，稍后刷新以更新「已下载」标记
       setTimeout(loadVideos, 1200);
     });
-    card.querySelector('[data-act="delete"]').addEventListener('click', async (e) => {
+    card.querySelector('[data-act="delete"]').addEventListener('click', (e) => {
       e.stopPropagation();
-      if (!confirm('确定删除「' + v.name + '」？')) return;
-      try {
-        await requestVideoDeletion(v);
-        showToast('已删除: ' + v.name);
-        loadVideos();
-      } catch (err) {
-        showToast('删除请求出错: ' + err.message);
-      }
+      return deleteVideoSnapshot(v);
     });
     card.addEventListener('click', () => openPlayer(v));
 
@@ -171,7 +184,7 @@ function renderWatchList() {
     });
     li.querySelector('.wi-del').addEventListener('click', (e) => {
       e.stopPropagation();
-      deleteVideoAt(i);
+      return deleteVideoSnapshot(v);
     });
     watchList.appendChild(li);
   });
@@ -180,7 +193,8 @@ function renderWatchList() {
 function openWatch(index) {
   if (index < 0 || index >= videos.length) return;
   currentWatchIndex = index;
-  const v = videos[index];
+  const v = videoSnapshot(videos[index]);
+  currentWatchVideo = v;
   watchTitle.textContent = v.name;
   watchVideo.src = v.url;
   watchVideo.play().catch(() => {});
@@ -196,22 +210,34 @@ function playNext() {
   openWatch(next);
 }
 
-async function deleteVideoAt(index) {
-  const v = videos[index];
-  if (!v) return;
+function clearWatchPlayback() {
+  currentWatchVideo = null;
+  currentWatchIndex = -1;
+  watchTitle.textContent = '';
+  watchVideo.pause();
+  watchVideo.removeAttribute('src');
+  watchVideo.load();
+  renderWatchList();
+}
+
+async function deleteVideoSnapshot(video) {
+  if (!video) return;
+  const v = videoSnapshot(video);
   if (!confirm('确定删除「' + v.name + '」？')) return;
+  const playbackAtConfirmation = currentWatchVideo;
+  const targetIndex = videoIndex(v);
+  // Capture candidate identities, not an index that could point at a new item
+  // after the request. Never interrupt a different playback selected meanwhile.
+  const successors = targetIndex < 0 ? [] :
+    [...videos.slice(targetIndex + 1), ...videos.slice(0, targetIndex)].map(videoSnapshot);
   try {
     await requestVideoDeletion(v);
     showToast('已删除: ' + v.name);
-    const target = index; // 删除后同一位置会补上原后续视频
-    await loadVideos();
-    if (videos.length === 0) {
-      currentWatchIndex = -1;
-      watchTitle.textContent = '';
-      watchVideo.removeAttribute('src');
-      watchVideo.load();
-    } else {
-      openWatch(Math.min(target, videos.length - 1));
+    const refreshed = await loadVideos();
+    if (currentWatchVideo === playbackAtConfirmation && sameVideoVersion(currentWatchVideo, v)) {
+      const next = refreshed ? successors.find(item => videoIndex(item) >= 0) : null;
+      if (next) openWatch(videoIndex(next));
+      else clearWatchPlayback();
     }
   } catch (err) {
     showToast('删除请求出错: ' + err.message);
@@ -226,7 +252,7 @@ collapseSide.addEventListener('click', () => {
 
 nextBtn.addEventListener('click', playNext);
 watchDelete.addEventListener('click', () => {
-  if (currentWatchIndex >= 0) deleteVideoAt(currentWatchIndex);
+  if (currentWatchVideo) return deleteVideoSnapshot(currentWatchVideo);
 });
 
 // 视频播完自动播放下一个
@@ -267,7 +293,7 @@ function switchTab(name) {
   viewWatch.classList.toggle('hidden', !isWatch);
   viewLibrary.classList.toggle('hidden', isWatch);
   if (isWatch) {
-    if (currentWatchIndex < 0 && videos.length > 0) openWatch(0);
+    if (!currentWatchVideo && videos.length > 0) openWatch(0);
     else watchVideo.play().catch(() => {});
   } else {
     watchVideo.pause();

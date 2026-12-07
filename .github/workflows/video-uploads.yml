@@ -7,6 +7,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   server:
     strategy:
@@ -27,6 +30,8 @@ jobs:
           STATIC_DIR: ${{ runner.temp }}/native-upload-static
           DATA_DIR: ${{ runner.temp }}/native-upload-data
         run: go test -race ./...
+      - name: Test web video deletion snapshots
+        run: node videos/tools/test_web_version_cleanup.cjs
   policies:
     runs-on: macos-15
     timeout-minutes: 10
