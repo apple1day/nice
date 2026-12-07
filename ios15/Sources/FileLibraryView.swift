@@ -72,8 +72,8 @@ private struct LocalImageDeletionPlan: Identifiable {
     }
 
     @ToolbarContentBuilder private var libraryToolbar: some ToolbarContent {
-        if localOnly {
-            ToolbarItem(placement: .navigationBarLeading) {
+        ToolbarItem(placement: .navigationBarLeading) {
+            if localOnly {
                 Button {
                     guard !refreshingLocal, !localDeletionDisabled else { return }
                     refreshingLocal = true
@@ -88,8 +88,8 @@ private struct LocalImageDeletionPlan: Identifiable {
                 .accessibilityIdentifier("refreshLocalFileLibrary")
             }
         }
-        if localOnly && (!localPhotos.isEmpty || selection.isSelecting) {
-            ToolbarItem(placement: .navigationBarTrailing) {
+        ToolbarItem(placement: .navigationBarTrailing) {
+            if localOnly && (!localPhotos.isEmpty || selection.isSelecting) {
                 Button(selection.isSelecting ? "取消" : "选择") {
                     if selection.isSelecting { selection.cancel() }
                     else { selection.begin() }
