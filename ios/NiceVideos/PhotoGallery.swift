@@ -119,11 +119,10 @@ private struct PhotoThumbnailTile: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityElement(children: .ignore)
         .accessibilityLabel(item.name)
         .accessibilityValue(isSelecting ? (isSelected ? "已选择" : "未选择") : (failed ? "无法预览" : "图片"))
         .accessibilityHint(isSelecting ? "点按切换选择状态" : "点按查看大图")
-        .accessibilityAddTraits(isSelecting && isSelected ? .isSelected : [])
+        .accessibilityAddTraits(isSelecting && isSelected ? [.isButton, .isSelected] : .isButton)
         .accessibilityIdentifier("viewFileImage." + item.name)
         .task(id: item.id) {
             failed = false
@@ -151,17 +150,23 @@ struct PhotoGalleryPager: View {
     let loadURL: @MainActor (PhotoGalleryItem) async throws -> URL
 
     var body: some View {
-        let current = items.firstIndex(where: { $0.id == selection }) ?? 0
-        TabView(selection: $selection) {
-            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                PhotoGalleryPage(item: item, shouldLoad: abs(index - current) <= 1,
-                                 isCurrent: item.id == selection, loadURL: loadURL)
-                    .tag(item.id)
+        if items.isEmpty {
+            // The parent dismisses after deleting the last image. Do not ask
+            // UIPageViewController to page an empty collection during that turn.
+            Color.black.accessibilityIdentifier("filePhotoPager")
+        } else {
+            let current = items.firstIndex(where: { $0.id == selection }) ?? 0
+            TabView(selection: $selection) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                    PhotoGalleryPage(item: item, shouldLoad: abs(index - current) <= 1,
+                                     isCurrent: item.id == selection, loadURL: loadURL)
+                        .tag(item.id)
+                }
             }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .background(Color.black)
+            .accessibilityIdentifier("filePhotoPager")
         }
-        .tabViewStyle(.page(indexDisplayMode: .never))
-        .background(Color.black)
-        .accessibilityIdentifier("filePhotoPager")
     }
 }
 

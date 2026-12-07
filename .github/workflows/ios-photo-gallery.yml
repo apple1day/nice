@@ -74,10 +74,11 @@ jobs:
             -only-testing:NiceVideosTests/PhotoGalleryTests \
             -only-testing:NiceVideosUITests/FileLibraryUITests \
             CODE_SIGNING_ALLOWED=NO test > ios/gallery-tests.log 2>&1; then
-            rg -n 'error:|Failing tests:|threw error|Test Case.*failed|Testing failed' ios/gallery-tests.log || true
+            grep -nE 'error:|Failing tests:|threw error|Test Case.*failed|Testing failed' ios/gallery-tests.log || true
             tail -n 120 ios/gallery-tests.log
             exit 1
           fi
+          grep -E 'Test Suite .* (passed|failed)|Executed [0-9]+ tests|Test Case.*passed' ios/gallery-tests.log | tail -n 60 || true
           tail -n 100 ios/gallery-tests.log
       - name: Save gallery test results
         if: always()
