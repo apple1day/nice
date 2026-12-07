@@ -50,11 +50,14 @@ import static org.junit.Assert.*;
 
 @RunWith(AndroidJUnit4.class)
 public final class ServerDownloadTest {
-    private static final String NAME = "样片 #+ 1%.mp4";
-    private static final String REMOTE_ONLY = "尚未下载.mp4";
 
     /** The Go list, delete and download routes, on the emulator's own loopback interface. */
     private static final class LocalServer implements Closeable {
+        // DownloadProvider cleanup and MediaStore indexing outlive an individual
+        // test. Keep filenames stable across generations here, unique across servers.
+        private final String testId = UUID.randomUUID().toString();
+        final String name = "样片 #+ 1% " + testId + ".mp4";
+        final String remoteOnly = "尚未下载 " + testId + ".mp4";
         final ServerSocket socket;
         final Thread worker;
         final byte[] media;
@@ -88,7 +91,7 @@ public final class ServerDownloadTest {
         }
         String address() { return "http://127.0.0.1:" + socket.getLocalPort(); }
         String version(String name) throws Exception {
-            byte[] identity = (name + ":" + (NAME.equals(name) ? listedSize : media.length) + ":" + revision)
+            byte[] identity = (name + ":" + (this.name.equals(name) ? listedSize : media.length) + ":" + revision)
                     .getBytes(StandardCharsets.UTF_8);
             return digest(identity);
         }
@@ -105,8 +108,8 @@ public final class ServerDownloadTest {
         }
         private byte[] index() throws Exception {
             JSONArray videos = new JSONArray();
-            if (!removed) videos.put(row(NAME, listedSize));
-            videos.put(row(REMOTE_ONLY, media.length));
+            if (!removed) videos.put(row(this.name, listedSize));
+            videos.put(row(this.remoteOnly, media.length));
             return new JSONObject().put("videos", videos).toString().getBytes(StandardCharsets.UTF_8);
         }
         private void serve() {
@@ -127,8 +130,8 @@ public final class ServerDownloadTest {
                                     line.substring(separator + 1).trim());
                         }
                         boolean list = "GET".equals(request[0]) && "/api/videos".equals(path);
-                        boolean movie = ("/api/download/" + NAME).equals(path)
-                                || ("/api/download/" + REMOTE_ONLY).equals(path);
+                        boolean movie = ("/api/download/" + this.name).equals(path)
+                                || ("/api/download/" + this.remoteOnly).equals(path);
                         boolean delete = "DELETE".equals(request[0]) && path.startsWith("/api/videos/");
                         String target = delete ? path.substring("/api/videos/".length())
                                 : movie ? path.substring("/api/download/".length()) : "";
@@ -147,10 +150,10 @@ public final class ServerDownloadTest {
                             deleteValidators.add(ifMatch == null ? "" : ifMatch);
                             transferEvents.add("DELETE " + target);
                             awaitGate(deleteGate, deleteReached);
-                            if (!rejectDeletion && deleteStatus == 200 && ifMatch != null && !mismatch && NAME.equals(target)) removed = true;
+                            if (!rejectDeletion && deleteStatus == 200 && ifMatch != null && !mismatch && this.name.equals(target)) removed = true;
                         }
                         if (movie && "GET".equals(request[0])) downloadValidators.add(ifMatch == null ? "" : ifMatch);
-                        byte[] response = list ? index() : movie ? (path.endsWith(NAME)
+                        byte[] response = list ? index() : movie ? (path.endsWith(this.name)
                                 ? Arrays.copyOf(media, truncateFirst ? listedSize - 8 : listedSize) : media) : new byte[0];
                         if (delete) response = new JSONObject().put("deleted", target).put("version", version(target))
                                 .toString().getBytes(StandardCharsets.UTF_8);
@@ -358,7 +361,7 @@ public final class ServerDownloadTest {
                 assertEquals(1, result.failed);
                 assertFalse(server.removed);
                 assertEquals(Collections.singletonList("\"" + downloaded.version + "\""), server.deleteValidators);
-                assertNotEquals(downloaded.version, server.version(NAME));
+                assertNotEquals(downloaded.version, server.version(server.name));
                 assertArrayEquals(server.media, Files.readAllBytes(copy.toPath()));
 
                 // Restore the remote generation only in this fixture, then replace the local
@@ -654,16 +657,16 @@ public final class ServerDownloadTest {
             try (ActivityScenario<MainActivity> scene = ActivityScenario.launch(MainActivity.class)) {
                 TestAppWindows controls = new TestAppWindows(scene);
                 controls.click("服务器");
-                click(scene, "下载 " + NAME);
+                click(scene, "下载 " + server.name);
                 await("Older version did not finish", 60, () -> library.all().stream()
-                        .anyMatch(e -> e.source.startsWith(base + "/") && e.name.equals(NAME)
+                        .anyMatch(e -> e.source.startsWith(base + "/") && e.name.equals(server.name)
                                 && VideoLibrary.READY.equals(e.state)));
 
                 server.listedSize = server.media.length;
                 controls.click("刷新");
                 AtomicBoolean newVersionAvailable = new AtomicBoolean();
                 await("Changed-size movie should offer a new download", 15, () -> {
-                    scene.onActivity(a -> newVersionAvailable.set(label(a.getWindow().getDecorView(), "下载 " + NAME) != null));
+                    scene.onActivity(a -> newVersionAvailable.set(label(a.getWindow().getDecorView(), "下载 " + server.name) != null));
                     return newVersionAvailable.get();
                 });
                 controls.click("全部下载");
@@ -679,9 +682,9 @@ public final class ServerDownloadTest {
                     try (android.os.ParcelFileDescriptor fd = library.openMovie(e)) {
                         assertEquals(e.bytes, fd.getStatSize());
                     }
-                    if (e.name.equals(REMOTE_ONLY)) otherMovies++;
-                    else if (e.name.equals(NAME) && e.bytes == server.media.length - 8) oldVersions++;
-                    else if (e.name.equals(NAME) && e.bytes == server.media.length) newVersions++;
+                    if (e.name.equals(server.remoteOnly)) otherMovies++;
+                    else if (e.name.equals(server.name) && e.bytes == server.media.length - 8) oldVersions++;
+                    else if (e.name.equals(server.name) && e.bytes == server.media.length) newVersions++;
                 }
                 assertEquals(1, oldVersions);
                 assertEquals(1, newVersions);
@@ -707,8 +710,8 @@ public final class ServerDownloadTest {
                 click(app, "一键下载然后删除远程视频");
                 await("Both originals should be deleted", 90, () -> server.deletes.size() == 2,
                         () -> transferDiagnostics(app, library, server));
-                assertEquals(Arrays.asList("GET " + NAME, "DELETE " + NAME,
-                        "GET " + REMOTE_ONLY, "DELETE " + REMOTE_ONLY), server.transferEvents);
+                assertEquals(Arrays.asList("GET " + server.name, "DELETE " + server.name,
+                        "GET " + server.remoteOnly, "DELETE " + server.remoteOnly), server.transferEvents);
                 for (VideoLibrary.Entry e : library.all()) {
                     if (!e.source.startsWith(base + "/")) continue;
                     assertEquals(VideoLibrary.READY, e.state);
@@ -738,12 +741,12 @@ public final class ServerDownloadTest {
                 click(app, "服务器");
                 click(app, "一键下载然后删除远程视频");
                 await("Second movie should be deleted", 90, () -> server.deletes.size() == 1);
-                assertEquals(Collections.singletonList(REMOTE_ONLY), server.deletes);
+                assertEquals(Collections.singletonList(server.remoteOnly), server.deletes);
                 assertFalse(server.removed);
                 assertTrue(library.all().stream().anyMatch(e -> e.source.startsWith(base + "/")
-                        && NAME.equals(e.name) && VideoLibrary.FAILED.equals(e.state)));
+                        && server.name.equals(e.name) && VideoLibrary.FAILED.equals(e.state)));
                 assertTrue(library.all().stream().anyMatch(e -> e.source.startsWith(base + "/")
-                        && REMOTE_ONLY.equals(e.name) && VideoLibrary.READY.equals(e.state)));
+                        && server.remoteOnly.equals(e.name) && VideoLibrary.READY.equals(e.state)));
             } finally {
                 for (VideoLibrary.Entry e : library.all()) if (e.source.startsWith(base + "/")) library.remove(e);
                 library.prefs.edit().putString("server", previous).commit();
@@ -759,10 +762,10 @@ public final class ServerDownloadTest {
             String base = server.address();
             List<ServerVideos.Movie> catalog = ServerVideos.list(base);
             VideoLibrary.Entry entry = new VideoLibrary.Entry(UUID.randomUUID().toString());
-            entry.name = NAME;
-            entry.source = ServerVideos.downloadEndpoint(base, NAME);
+            entry.name = server.name;
+            entry.source = ServerVideos.downloadEndpoint(base, server.name);
             entry.bytes = server.media.length;
-            entry.remoteVersion = server.version(NAME);
+            entry.remoteVersion = server.version(server.name);
             entry.disk = entry.id + ".mp4";
             File copy = library.file(entry);
             try {
@@ -802,7 +805,7 @@ public final class ServerDownloadTest {
                 DownloadedServerDeletion.Result failure = DownloadedServerDeletion.run(snapshot, library, () -> true);
                 assertEquals(1, failure.failed);
                 assertEquals(0, failure.deleted);
-                assertEquals(Collections.singletonList(NAME), server.deletes);
+                assertEquals(Collections.singletonList(server.name), server.deletes);
                 assertEquals(Collections.singletonList("\"" + entry.remoteVersion + "\""), server.deleteValidators);
                 assertEquals(VideoLibrary.READY, library.find(entry.id).state);
                 assertArrayEquals(server.media, Files.readAllBytes(copy.toPath()));
@@ -833,7 +836,7 @@ public final class ServerDownloadTest {
             library.prefs.edit().putString("server", base).commit();
             try (ActivityScenario<MainActivity> app = ActivityScenario.launch(MainActivity.class)) {
                 click(app, "服务器");
-                click(app, "下载 " + NAME);
+                click(app, "下载 " + server.name);
                 VideoLibrary.Entry e = null;
                 long deadline = SystemClock.elapsedRealtime() + 60_000;
                 while (SystemClock.elapsedRealtime() < deadline) {
@@ -848,7 +851,7 @@ public final class ServerDownloadTest {
                         VideoLibrary.READY, e.state);
                 assertTrue("Download route didn't receive GET for the decoded filename", server.downloaded);
                 assertEquals(server.media.length, e.bytes);
-                assertEquals(server.version(NAME), e.remoteVersion);
+                assertEquals(server.version(server.name), e.remoteVersion);
                 assertFalse(e.localIdentity.isEmpty());
                 assertEquals(Collections.singletonList("\"" + e.remoteVersion + "\""), server.downloadValidators);
                 assertTrue(e.publicDownload);
@@ -882,7 +885,7 @@ public final class ServerDownloadTest {
 
                 click(app, "一键删除已下载视频（1）");
                 await("Expected DELETE for the one completed movie", 15, () -> !server.deletes.isEmpty());
-                assertEquals(Collections.singletonList(NAME), server.deletes);
+                assertEquals(Collections.singletonList(server.name), server.deletes);
                 assertNotNull("Offline record disappeared", library.find(e.id));
                 try (InputStream in = context.getContentResolver().openInputStream(library.uri(e))) {
                     assertNotNull(in);
