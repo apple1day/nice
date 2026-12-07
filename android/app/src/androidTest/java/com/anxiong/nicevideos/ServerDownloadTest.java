@@ -246,11 +246,21 @@ public final class ServerDownloadTest {
         for (VideoLibrary.Entry entry : library.all()) {
             if (!entry.source.startsWith(server.address() + "/")) continue;
             details.append("\n").append(entry.name).append(" state=").append(entry.state)
-                    .append(" error=").append(entry.error).append(" proof=").append(entry.localIdentity);
+                    .append(" error=").append(entry.error).append(" proof=").append(entry.localIdentity)
+                    .append(" job=").append(entry.job).append(" disk=").append(entry.disk)
+                    .append(" publicUri=").append(entry.publicUri);
+            try (Cursor row = library.manager().query(new DownloadManager.Query().setFilterById(entry.job))) {
+                if (row == null || !row.moveToFirst()) details.append(" DM record missing");
+                else details.append(" DM status=").append(row.getInt(row.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)))
+                        .append(" reason=").append(row.getInt(row.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON)))
+                        .append(" bytes=").append(row.getLong(row.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)))
+                        .append('/').append(row.getLong(row.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)))
+                        .append(" uri=").append(row.getString(row.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI)));
+            } catch (RuntimeException ex) { details.append(" DM error=").append(ex.getMessage()); }
             try (android.os.ParcelFileDescriptor fd = library.openRemoteDeletionCopy(entry)) {
                 details.append(" current=").append(VideoLibrary.localIdentity(fd))
                         .append(" locationMatches=").append(library.atRecordedLocation(entry));
-            } catch (IOException ex) { details.append(" openError=").append(ex.getMessage()); }
+            } catch (IOException | RuntimeException ex) { details.append(" openError=").append(ex.getMessage()); }
         }
         AtomicReference<String> visible = new AtomicReference<>("");
         app.onActivity(activity -> visible.set(visibleText(activity.getWindow().getDecorView())));
@@ -409,11 +419,10 @@ public final class ServerDownloadTest {
                 assertTrue(library.enqueue(original, null));
                 VideoLibrary.Entry pending = library.all().stream()
                         .filter(e -> VideoLibrary.sameDownload(original, e)).findFirst().get();
-                File published = awaitSystemCompletionWithoutAppPoll(library, pending);
+                awaitSystemCompletionWithoutAppPoll(library, pending);
                 byte[] edited = server.media.clone();
                 edited[edited.length - 1] ^= 1;
-                writePublishedByte(published, edited.length - 1, edited[edited.length - 1]);
-                assertEquals(server.media.length, published.length());
+                writePublishedByte(library, pending, edited.length - 1, edited[edited.length - 1]);
                 assertEquals(VideoLibrary.TRANSFER, library.find(pending.id).state);
 
                 // The first app poll sees only the externally edited bytes. Its
@@ -437,7 +446,7 @@ public final class ServerDownloadTest {
                 assertTrue(server.deletes.isEmpty());
                 assertFalse(server.removed);
                 assertEquals(VideoLibrary.READY, library.find(pending.id).state);
-                assertArrayEquals(edited, Files.readAllBytes(published.toPath()));
+                assertArrayEquals(edited, readPublishedBytes(library, pending));
             } finally {
                 for (VideoLibrary.Entry e : library.all()) if (e.source.startsWith(base + "/")) library.remove(e);
             }
@@ -543,10 +552,10 @@ public final class ServerDownloadTest {
                 assertTrue(library.enqueue(original, null));
                 VideoLibrary.Entry pending = library.all().stream()
                         .filter(e -> VideoLibrary.sameDownload(original, e)).findFirst().get();
-                File published = awaitSystemCompletionWithoutAppPoll(library, pending);
+                awaitSystemCompletionWithoutAppPoll(library, pending);
                 byte[] edited = server.media.clone();
                 edited[0] = '{';
-                writePublishedByte(published, 0, edited[0]);
+                writePublishedByte(library, pending, 0, edited[0]);
                 assertEquals(VideoLibrary.TRANSFER, library.find(pending.id).state);
                 VideoLibrary.Transfer status = library.check(pending);
                 assertEquals(VideoLibrary.FAILED, status.state);
@@ -555,7 +564,7 @@ public final class ServerDownloadTest {
                 pending.error = status.label;
                 assertTrue(library.saveCommitted(pending));
                 assertNotNull(library.manager().getUriForDownloadedFile(pending.job));
-                assertArrayEquals(edited, Files.readAllBytes(published.toPath()));
+                assertArrayEquals(edited, readPublishedBytes(library, pending));
                 assertEquals(0, DownloadedServerDeletion.plan(base, Collections.singletonList(original),
                         Collections.singletonList(pending)).size());
                 assertTrue(server.digestValidators.isEmpty());
@@ -567,8 +576,7 @@ public final class ServerDownloadTest {
         }
     }
 
-    private static File awaitSystemCompletionWithoutAppPoll(VideoLibrary library, VideoLibrary.Entry pending) {
-        AtomicReference<File> published = new AtomicReference<>();
+    private static void awaitSystemCompletionWithoutAppPoll(VideoLibrary library, VideoLibrary.Entry pending) {
         await("DownloadManager did not finish while the app was inactive", 60, () -> {
             try (Cursor row = library.manager().query(new DownloadManager.Query().setFilterById(pending.job))) {
                 assertNotNull(row);
@@ -578,19 +586,37 @@ public final class ServerDownloadTest {
                 if (status != DownloadManager.STATUS_SUCCESSFUL) return false;
                 Uri location = Uri.parse(row.getString(row.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI)));
                 assertEquals("file", location.getScheme());
-                published.set(new File(location.getPath()));
+                assertNotNull(location.getPath());
                 return true;
             }
         });
         assertEquals(VideoLibrary.TRANSFER, library.find(pending.id).state);
-        return published.get();
     }
 
-    private static void writePublishedByte(File published, long offset, byte value) throws Exception {
-        try (android.os.ParcelFileDescriptor fd = android.os.ParcelFileDescriptor.open(
-                published, android.os.ParcelFileDescriptor.MODE_READ_WRITE)) {
+    private static void writePublishedByte(VideoLibrary library, VideoLibrary.Entry pending, long offset, byte value)
+            throws Exception {
+        // DownloadProvider owns the published file. Use its writable URI so the
+        // simulated external edit does not depend on MediaStore/FUSE indexing.
+        Uri published = library.manager().getUriForDownloadedFile(pending.job);
+        assertNotNull(published);
+        try (android.os.ParcelFileDescriptor fd = library.context.getContentResolver().openFileDescriptor(published, "rw")) {
+            assertNotNull(fd);
+            assertEquals(pending.bytes, fd.getStatSize());
             assertEquals(1, android.system.Os.pwrite(fd.getFileDescriptor(), new byte[]{value}, 0, 1, offset));
             android.system.Os.fsync(fd.getFileDescriptor());
+            byte[] actual = new byte[1];
+            assertEquals(1, android.system.Os.pread(fd.getFileDescriptor(), actual, 0, 1, offset));
+            assertEquals(value, actual[0]);
+            assertEquals(pending.bytes, fd.getStatSize());
+        }
+    }
+
+    private static byte[] readPublishedBytes(VideoLibrary library, VideoLibrary.Entry pending) throws IOException {
+        try (InputStream input = new android.os.ParcelFileDescriptor.AutoCloseInputStream(
+                library.manager().openDownloadedFile(pending.job)); ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            byte[] buffer = new byte[8192];
+            for (int count; (count = input.read(buffer)) != -1; ) output.write(buffer, 0, count);
+            return output.toByteArray();
         }
     }
 
@@ -817,7 +843,9 @@ public final class ServerDownloadTest {
                 }
                 assertNull(server.failure);
                 assertNotNull("No DownloadManager record", e);
-                assertEquals("System download: " + e.state + " / " + e.error, VideoLibrary.READY, e.state);
+                assertEquals("System download: " + e.state + " / " + e.error
+                        + (VideoLibrary.READY.equals(e.state) ? "" : transferDiagnostics(app, library, server)),
+                        VideoLibrary.READY, e.state);
                 assertTrue("Download route didn't receive GET for the decoded filename", server.downloaded);
                 assertEquals(server.media.length, e.bytes);
                 assertEquals(server.version(NAME), e.remoteVersion);
