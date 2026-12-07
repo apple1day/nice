@@ -58,6 +58,27 @@ struct FileLibraryView: View {
     }
 
     var body: some View {
+        lifecycleContent
+            .alert("文件操作失败", isPresented: Binding(
+                get: { preview == nil && store.errorMessage != nil },
+                set: { if !$0 { store.errorMessage = nil } }
+            )) { Button("确定", role: .cancel) { store.errorMessage = nil } }
+            message: { Text(store.errorMessage ?? "") }
+    }
+
+    private var lifecycleContent: some View {
+        remoteDeletionContent
+            .onChange(of: store.server) { _, _ in pendingRemoteDeletion = nil }
+            .onChange(of: visiblePhotoTokens) { _, tokens in photoSelection.retainVisible(tokens) }
+            .onChange(of: showingServer) { _, _ in
+                photoSelection.cancel()
+                pendingImageDeletion = []
+            }
+            .fullScreenCover(item: $preview) { session in FileImagePreview(session: session, store: store) }
+            .task(id: scenePhase) { if scenePhase == .active { store.reconcileFiles() } }
+    }
+
+    @ViewBuilder private var libraryContent: some View {
         Group {
             if showingServer {
                 List {
@@ -70,26 +91,35 @@ struct FileLibraryView: View {
                 }
             } else { localGalleryContent }
         }
-        .navigationTitle("图片与文件")
-        .searchable(text: $search, prompt: "搜索文件名")
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                if showingServer {
-                    Button { store.refresh() } label: { Label("刷新", systemImage: "arrow.clockwise") }
-                        .disabled(store.server.isEmpty || store.loading || store.deletingRemote || store.deletingLocalImages)
-                        .accessibilityIdentifier("refreshFileLibrary")
-                } else if !localImages.isEmpty || photoSelection.isSelecting {
-                    Button(photoSelection.isSelecting ? "取消" : "选择") {
-                        if photoSelection.isSelecting { photoSelection.cancel() }
-                        else { photoSelection.begin() }
-                    }
-                    .disabled(store.deletingLocalImages)
-                    .accessibilityIdentifier("filePhotoSelection")
+    }
+
+    private var navigationContent: some View {
+        libraryContent
+            .navigationTitle("图片与文件")
+            .searchable(text: $search, prompt: "搜索文件名")
+            .toolbar { libraryToolbar }
+            .safeAreaInset(edge: .bottom) { if photoSelection.isSelecting { photoSelectionBar } }
+    }
+
+    @ToolbarContentBuilder private var libraryToolbar: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            if showingServer {
+                Button { store.refresh() } label: { Label("刷新", systemImage: "arrow.clockwise") }
+                    .disabled(store.server.isEmpty || store.loading || store.deletingRemote || store.deletingLocalImages)
+                    .accessibilityIdentifier("refreshFileLibrary")
+            } else if !localImages.isEmpty || photoSelection.isSelecting {
+                Button(photoSelection.isSelecting ? "取消" : "选择") {
+                    if photoSelection.isSelecting { photoSelection.cancel() }
+                    else { photoSelection.begin() }
                 }
+                .disabled(store.deletingLocalImages)
+                .accessibilityIdentifier("filePhotoSelection")
             }
         }
-        .safeAreaInset(edge: .bottom) { if photoSelection.isSelecting { photoSelectionBar } }
-        .task(id: scenePhase) { if scenePhase == .active { store.reconcileFiles() } }
+    }
+
+    private var localDeletionContent: some View {
+        navigationContent
         .confirmationDialog("删除本地文件？", isPresented: Binding(
             get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } }
         ), titleVisibility: .visible, presenting: pendingDeletion) { record in
@@ -98,6 +128,10 @@ struct FileLibraryView: View {
         } message: { record in
             Text("\(record.file.name)\n将清理本机文件和下载记录，服务器原文件保留。")
         }
+    }
+
+    private var imageDeletionContent: some View {
+        localDeletionContent
         .confirmationDialog("删除所选本地图片？", isPresented: Binding(
             get: { !pendingImageDeletion.isEmpty }, set: { if !$0 { pendingImageDeletion = [] } }
         ), titleVisibility: .visible, presenting: pendingImageDeletion.isEmpty ? nil : pendingImageDeletion) { snapshots in
@@ -113,6 +147,10 @@ struct FileLibraryView: View {
         } message: { snapshots in
             Text("将删除所选的 \(snapshots.count) 张手机本地图片及下载记录，服务器原图保留。此操作无法撤销。")
         }
+    }
+
+    private var remoteDeletionContent: some View {
+        imageDeletionContent
         .confirmationDialog("删除远程已下载图片？", isPresented: Binding(
             get: { pendingRemoteDeletion != nil }, set: { if !$0 { pendingRemoteDeletion = nil } }
         ), titleVisibility: .visible, presenting: pendingRemoteDeletion) { plan in
@@ -124,18 +162,6 @@ struct FileLibraryView: View {
         } message: { plan in
             Text("服务器：\(plan.server)\n将核验并删除已确认的 \(plan.records.count) 张远程原图，手机本地图片保留。未下载完成、本地缺失或内容已变化的图片会跳过。")
         }
-        .onChange(of: store.server) { _, _ in pendingRemoteDeletion = nil }
-        .onChange(of: visiblePhotoTokens) { _, tokens in photoSelection.retainVisible(tokens) }
-        .onChange(of: showingServer) { _, _ in
-            photoSelection.cancel()
-            pendingImageDeletion = []
-        }
-        .fullScreenCover(item: $preview) { session in FileImagePreview(session: session, store: store) }
-        .alert("文件操作失败", isPresented: Binding(
-            get: { preview == nil && store.errorMessage != nil },
-            set: { if !$0 { store.errorMessage = nil } }
-        )) { Button("确定", role: .cancel) { store.errorMessage = nil } }
-        message: { Text(store.errorMessage ?? "") }
     }
 
     private var libraryControls: some View {
@@ -401,40 +427,61 @@ private struct FileImagePreview: View {
     private var tokens: [String] { records.map(\.taskToken) }
 
     var body: some View {
+        NavigationStack {
+            deletionContent
+                .alert("删除失败", isPresented: Binding(get: { deleteError != nil }, set: { if !$0 { deleteError = nil } })) {
+                    Button("确定", role: .cancel) { deleteError = nil }
+                } message: { Text(deleteError ?? "") }
+                .onChange(of: tokens) { previous, _ in reconcileSelection(previous: previous) }
+        }
+    }
+
+    private var pager: some View {
         let shownRecords = records
         let byToken = Dictionary(uniqueKeysWithValues: shownRecords.map { ($0.taskToken, $0) })
-        NavigationStack {
-            PhotoGalleryPager(
-                items: shownRecords.map { PhotoGalleryItem(id: $0.taskToken, name: $0.file.name) },
-                selection: $selectedToken,
-                loadURL: { item in
-                    guard let record = byToken[item.id] else { throw ClientError("图片已删除或下载记录已变化。") }
-                    return try store.localURL(for: record)
-                }
-            )
-            .safeAreaInset(edge: .bottom) {
-                if let record = current, let index = shownRecords.firstIndex(where: { $0.taskToken == selectedToken }) {
-                    Text("\(index + 1) / \(shownRecords.count)")
-                        .font(.subheadline).monospacedDigit()
-                        .frame(maxWidth: .infinity).padding(12)
-                        .background(.regularMaterial)
-                        .accessibilityIdentifier("filePhotoPreviewPosition")
-                        .accessibilityLabel(record.file.name)
-                        .accessibilityValue("\(index + 1) / \(shownRecords.count)")
-                }
+        return PhotoGalleryPager(
+            items: shownRecords.map { PhotoGalleryItem(id: $0.taskToken, name: $0.file.name) },
+            selection: $selectedToken,
+            loadURL: { item in
+                guard let record = byToken[item.id] else { throw ClientError("图片已删除或下载记录已变化。") }
+                return try store.localURL(for: record)
             }
+        )
+    }
+
+    @ViewBuilder private var positionBar: some View {
+        if let record = current, let index = records.firstIndex(where: { $0.taskToken == selectedToken }) {
+            Text("\(index + 1) / \(records.count)")
+                .font(.subheadline).monospacedDigit()
+                .frame(maxWidth: .infinity).padding(12)
+                .background(.regularMaterial)
+                .accessibilityIdentifier("filePhotoPreviewPosition")
+                .accessibilityLabel(record.file.name)
+                .accessibilityValue("\(index + 1) / \(records.count)")
+        }
+    }
+
+    private var navigationContent: some View {
+        pager
+            .safeAreaInset(edge: .bottom) { positionBar }
             .navigationTitle(current?.file.name ?? "图片")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }.accessibilityIdentifier("closeFileImage")
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Button(role: .destructive) { pendingDeletion = current } label: { Label("删除", systemImage: "trash") }
-                        .disabled(current == nil || store.deletingRemote || store.deletingLocalImages)
-                        .accessibilityIdentifier("deletePreviewImage")
-                }
-            }
+            .toolbar { previewToolbar }
+    }
+
+    @ToolbarContentBuilder private var previewToolbar: some ToolbarContent {
+        ToolbarItem(placement: .cancellationAction) {
+            Button("关闭") { dismiss() }.accessibilityIdentifier("closeFileImage")
+        }
+        ToolbarItem(placement: .primaryAction) {
+            Button(role: .destructive) { pendingDeletion = current } label: { Label("删除", systemImage: "trash") }
+                .disabled(current == nil || store.deletingRemote || store.deletingLocalImages)
+                .accessibilityIdentifier("deletePreviewImage")
+        }
+    }
+
+    private var deletionContent: some View {
+        navigationContent
             .confirmationDialog("删除本地图片？", isPresented: Binding(
                 get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } }
             ), titleVisibility: .visible, presenting: pendingDeletion) { record in
@@ -446,11 +493,6 @@ private struct FileImagePreview: View {
                 }
                 Button("取消", role: .cancel) { pendingDeletion = nil }
             } message: { record in Text("\(record.file.name)\n服务器原文件保留。") }
-            .alert("删除失败", isPresented: Binding(get: { deleteError != nil }, set: { if !$0 { deleteError = nil } })) {
-                Button("确定", role: .cancel) { deleteError = nil }
-            } message: { Text(deleteError ?? "") }
-            .onChange(of: tokens) { previous, _ in reconcileSelection(previous: previous) }
-        }
     }
 
     private func reconcileSelection(previous: [String]) {
