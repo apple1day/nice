@@ -33,6 +33,7 @@ private struct LocalImageDeletionPlan: Identifiable {
     @State private var selection = BatchSelection()
     @State private var imageDeletion: LocalImageDeletionPlan?
     @State private var deleteError: String?
+    @State private var refreshingLocal = false
 
     private func matches(_ file: LibraryFile) -> Bool {
         filter.includes(file) && (query.isEmpty || file.name.localizedCaseInsensitiveContains(query))
@@ -56,6 +57,22 @@ private struct LocalImageDeletionPlan: Identifiable {
         .searchable(text: $query, prompt: "搜索文件名")
         .buttonStyle(.borderless)
         .toolbar {
+            if localOnly {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button {
+                        guard !refreshingLocal, !localDeletionDisabled else { return }
+                        refreshingLocal = true
+                        Task {
+                            defer { refreshingLocal = false }
+                            await model.scan()
+                        }
+                    } label: {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(refreshingLocal || localDeletionDisabled)
+                    .accessibilityIdentifier("refreshLocalFileLibrary")
+                }
+            }
             if localOnly && (!localPhotos.isEmpty || selection.isSelecting) {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button(selection.isSelecting ? "取消" : "选择") {
@@ -63,7 +80,7 @@ private struct LocalImageDeletionPlan: Identifiable {
                         else { selection.begin() }
                     }
                     .disabled(model.deletingLocalImages)
-                    .accessibilityIdentifier("selectLibraryImages")
+                    .accessibilityIdentifier("filePhotoSelection")
                 }
             }
         }
@@ -85,7 +102,7 @@ private struct LocalImageDeletionPlan: Identifiable {
             imageDeletion = nil
         }
         .onChange(of: server.address) { _ in remoteDeletion = nil }
-        .sheet(item: $selectedImage) { record in
+        .fullScreenCover(item: $selectedImage) { record in
             FileImageViewer(record: record, records: previewRecords, model: model, gate: gate)
         }
         .alert("删除本地文件？", isPresented: Binding(
@@ -105,7 +122,7 @@ private struct LocalImageDeletionPlan: Identifiable {
         .confirmationDialog("删除所选本地图片？", isPresented: Binding(
             get: { imageDeletion != nil }, set: { if !$0 { imageDeletion = nil } }
         ), titleVisibility: .visible, presenting: imageDeletion) { plan in
-            Button("删除 \(plan.records.count) 张本地图片", role: .destructive) {
+            Button("删除本地图片（\(plan.records.count) 张）", role: .destructive) {
                 imageDeletion = nil
                 Task {
                     guard !localDeletionDisabled else { return }
@@ -263,11 +280,11 @@ private struct LocalImageDeletionPlan: Identifiable {
             Button(selection.allSelected(in: photoTokens) ? "取消全选" : "全选") {
                 selection.toggleAll(in: photoTokens)
             }
-            .accessibilityIdentifier("selectAllLibraryImages")
+            .accessibilityIdentifier("filePhotoSelectAll")
             Spacer(minLength: 0)
             Text("已选 \(selection.tokens.count) 张")
                 .font(.subheadline).monospacedDigit()
-                .accessibilityIdentifier("selectedLibraryImageCount")
+                .accessibilityIdentifier("filePhotoSelectionCount")
             Spacer(minLength: 0)
             Button(role: .destructive) {
                 let records = localPhotos.filter { selection.contains($0.photoToken) }
@@ -276,7 +293,7 @@ private struct LocalImageDeletionPlan: Identifiable {
                 Label("删除", systemImage: "trash")
             }
             .disabled(selection.tokens.isEmpty || localDeletionDisabled)
-            .accessibilityIdentifier("deleteSelectedLibraryImages")
+            .accessibilityIdentifier("deleteSelectedFileImages")
         }
         .padding(.horizontal, 16).padding(.vertical, 14)
         .background(.regularMaterial)
