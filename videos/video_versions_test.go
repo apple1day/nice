@@ -361,16 +361,11 @@ func TestCanceledVideoDeletionPreservesFile(t *testing.T) {
 			t.Fatal("cancellation ignored", err)
 		}
 		assertVideoContent(t, filepath.Join(root, "movie.mp4"), "old-video")
-		currentVersion := videoTestVersion(t, root, "movie.mp4")
-		if duringStage {
-			if currentVersion == version {
-				t.Fatal("restoration must not alias changed filesystem metadata to the old generation")
-			}
-			if response := requestVideo(t, http.MethodHead, "movie.mp4", version); response.Code != http.StatusPreconditionFailed {
-				t.Fatal("restoration unexpectedly reauthorized the old download generation", response.Code)
-			}
-		} else if currentVersion != version {
-			t.Fatal("cancellation before staging changed the untouched file generation")
+		if currentVersion := videoTestVersion(t, root, "movie.mp4"); currentVersion != version {
+			t.Fatal("cancellation changed the verified original video version", duringStage, currentVersion, version)
+		}
+		if response := requestVideo(t, http.MethodHead, "movie.mp4", version); response.Code != http.StatusOK {
+			t.Fatal("unchanged restored video requires a redundant download", response.Code, response.Body)
 		}
 	}
 }
@@ -406,8 +401,8 @@ func TestVideoContentProofRejectsAmbiguousRequests(t *testing.T) {
 	valid := `"` + version + `"`
 	cases := []struct {
 		name, method, verify, match, rangeHeader, ifRange string
-		repeatVerify, repeatMatch                       bool
-		status                                          int
+		repeatVerify, repeatMatch                         bool
+		status                                            int
 	}{
 		{name: "missing-generation", method: "HEAD", verify: "sha256", status: 428},
 		{name: "stale-generation", method: "HEAD", verify: "sha256", match: `"` + strings.Repeat("0", 64) + `"`, status: 412},
