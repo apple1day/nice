@@ -227,7 +227,8 @@ class DeviceAndExpiryTests(unittest.TestCase):
                 patch.object(signing, "project_settings", side_effect=settings), \
                 patch.object(signing, "run", side_effect=fake_run), \
                 patch.object(signing, "reset_profiles", side_effect=reset), \
-                patch.object(signing, "signature_report", return_value=report):
+                patch.object(signing, "signature_report", return_value=report), \
+                patch("signing_receipt.record_install"):
             signing.renew(["ios", "ios15"], args, Path("/unused"))
         self.assertEqual(events[:3], ["bash", "bash", "reset"])
         builds = [command for command, _ in commands if command[0] == "xcodebuild"]
@@ -243,6 +244,119 @@ class DeviceAndExpiryTests(unittest.TestCase):
         for command, kwargs in commands[:2]:
             self.assertEqual(kwargs["env"]["NICEVIDEOS_SIGNING_TEAM"], "TEAM")
             self.assertNotIn("NICEVIDEOS_SIGNING_BUNDLE", kwargs["env"])
+
+
+class InstallationReceiptTests(unittest.TestCase):
+    """Exercise renewal ordering and partial success without signing a real device."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        self.receipts = self.home / "receipts"
+        self.receipts.mkdir()
+        self.installed = []
+        self.apps = []
+        self.fail_stage = None
+        self.fail_app = None
+        self.receipt_failure_for = None
+        self.stdout = io.StringIO()
+        self.stderr = io.StringIO()
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(contextlib.redirect_stdout(self.stdout))
+        self.stack.enter_context(contextlib.redirect_stderr(self.stderr))
+        self.stack.enter_context(patch.object(signing.shutil, "which", return_value="tool"))
+        self.stack.enter_context(patch.object(signing, "devices", return_value=[
+            DeviceAndExpiryTests.modern, DeviceAndExpiryTests.old]))
+        self.stack.enter_context(patch.object(signing, "project_settings", return_value={}))
+        self.stack.enter_context(patch.object(signing, "reset_profiles", return_value=(None, [])))
+        self.stack.enter_context(patch.object(signing, "signature_report", return_value={
+            "expiry": "future", "remaining": "2 天 0 小时", "uuid": "new", "extended": None}))
+        self.stack.enter_context(patch.object(signing, "run", side_effect=self.run_command))
+        self.recorder = self.stack.enter_context(
+            patch("signing_receipt.record_install", side_effect=self.record))
+        self.args = signing.parser().parse_args([
+            "--renew", "--team", "TEAM", "--device-ios", "new", "--device-ios15", "old",
+            "--bundle-ios", "com.local.full", "--bundle-ios15", "com.local.lite"])
+
+    def run_command(self, command, **kwargs):
+        if command[0] == "xcodebuild":
+            derived = Path(command[command.index("-derivedDataPath") + 1])
+            name = command[command.index("-scheme") + 1]
+            app = derived / "Build/Products/Debug-iphoneos" / (name + ".app")
+            if self.fail_stage == "build" and app.name == self.fail_app:
+                raise signing.SigningError("build failed")
+            app.mkdir(parents=True)
+            self.apps.append(app)
+        elif command[0] == "codesign":
+            if self.fail_stage == "codesign" and Path(command[-1]).name == self.fail_app:
+                raise signing.SigningError("signature verification failed")
+        elif command[:5] == ["xcrun", "devicectl", "device", "install", "app"] or command[0] == "ios-deploy":
+            app = Path(command[-1])
+            if self.fail_stage == "install" and app.name == self.fail_app:
+                raise signing.SigningError("installation failed")
+            self.installed.append(app)
+
+    def record(self, app_key, app_path, device_id, *, expected_bundle_id):
+        self.assertIn(app_path, self.installed, "receipt must follow installer success")
+        self.assertTrue(app_path.is_dir(), "receipt must precede temporary build cleanup")
+        if app_key == self.receipt_failure_for:
+            raise OSError("receipt storage unavailable")
+        path = self.receipts / (app_key + ".json")
+        path.write_text(json.dumps({"bundle": expected_bundle_id, "device": device_id}))
+        return path
+
+    def test_each_device_gets_receipt_before_temporary_build_is_removed(self):
+        signing.renew(["ios", "ios15"], self.args, self.home)
+        self.assertEqual(len(self.installed), 2)
+        self.assertEqual(self.recorder.call_count, 2)
+        self.assertEqual(json.loads((self.receipts / "nice-ios.json").read_text()),
+                         {"bundle": "com.local.full", "device": "new"})
+        self.assertEqual(json.loads((self.receipts / "nice-ios15.json").read_text()),
+                         {"bundle": "com.local.lite", "device": "old"})
+        self.assertTrue(all(not app.exists() for app in self.apps))
+        self.assertNotIn("保存失败", self.stderr.getvalue())
+
+    def test_failed_build_verification_or_install_never_records_success(self):
+        for stage in ("build", "codesign", "install"):
+            with self.subTest(stage=stage):
+                self.fail_stage = stage
+                self.fail_app = "NiceVideos.app"
+                self.recorder.reset_mock()
+                with self.assertRaises(signing.SigningError):
+                    signing.renew(["ios"], self.args, self.home)
+                self.recorder.assert_not_called()
+                self.assertEqual(self.installed, [])
+                self.assertEqual(list(self.receipts.iterdir()), [])
+                self.assertTrue(all(not app.exists() for app in self.apps))
+
+    def test_receipt_failure_preserves_success_and_continues_other_variant(self):
+        previous = self.receipts / "nice-ios.json"
+        previous.write_text("previous successful installation")
+        self.receipt_failure_for = "nice-ios"
+        signing.renew(["ios", "ios15"], self.args, self.home)
+        self.assertEqual(len(self.installed), 2)
+        self.assertEqual(self.recorder.call_count, 2)
+        self.assertEqual(previous.read_text(), "previous successful installation")
+        self.assertTrue((self.receipts / "nice-ios15.json").is_file())
+        self.assertIn("NiceVideos 已安装成功，但签名到期记录保存失败", self.stderr.getvalue())
+        self.assertIn("NiceVideos15 覆盖安装完成", self.stdout.getvalue())
+        self.assertTrue(all(not app.exists() for app in self.apps))
+
+    def test_second_install_failure_keeps_first_success_and_previous_second_receipt(self):
+        previous = self.receipts / "nice-ios15.json"
+        previous.write_text("previous lite installation")
+        self.fail_stage = "install"
+        self.fail_app = "NiceVideos15.app"
+        with self.assertRaises(signing.SigningError):
+            signing.renew(["ios", "ios15"], self.args, self.home)
+        self.assertEqual(len(self.installed), 1)
+        self.recorder.assert_called_once()
+        self.assertTrue((self.receipts / "nice-ios.json").is_file())
+        self.assertEqual(previous.read_text(), "previous lite installation")
+        self.assertIn("已完成的版本：ios", self.stderr.getvalue())
+        self.assertTrue(all(not app.exists() for app in self.apps))
 
 
 class ProjectPreservationTests(unittest.TestCase):

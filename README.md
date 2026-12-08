@@ -152,3 +152,17 @@ sh refresh.sh --help
 ```
 
 恢复保留备份且不覆盖 Xcode 已重新下载的同名描述文件。原入口 `ios/refresh-signing.sh` 继续可用，默认只处理完整版并复用同一实现。
+
+### 统一查看三个 App 的签名到期时间
+
+配合 [vrPlay 的 `check-app-signatures.sh`](https://github.com/apple1day/vrPlay/blob/main/check-app-signatures.sh)，可在一个入口查看 vrPlay、NiceVideos 和 Cassette 的签名到期时间。NiceVideos 完整版和 iOS 15 版按各自的设备、Team 与 Bundle ID 分别记录。
+
+在更新后的 vrPlay 仓库根目录执行：
+
+```sh
+bash check-app-signatures.sh
+```
+
+本仓库的 `sh refresh.sh --renew` 会在每个版本**覆盖安装成功后**、临时构建目录清理前，保存本次安装包的签名到期回执。只重置缓存、构建失败或安装失败均不生成成功记录；双版本续签中，先完成的版本会保留自己的记录。如果保存回执失败，终端会提示“已安装成功，但签名到期记录保存失败”，不会把成功安装判为失败。
+
+回执默认保存在 `~/Library/Application Support/AppSigningMonitor`；需要改位置时，为续签脚本和统一检查命令设置同一个 `SIGNING_MONITOR_DIR`。统一检查读取的是本机保存的安装证据，不会实时读回手机的签名；在 Xcode 或其他工具重新安装后，旧记录可能不再代表手机当前版本。以前脚本完成的安装没有这类回执，下一次通过更新后的 `--renew` 安装成功时会自动记录。
