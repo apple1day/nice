@@ -371,6 +371,18 @@ def renew(variants, args, home):
                 run(installer_command(plan["device"], app))
                 reports.append((variant, report))
                 print(f"{name} 覆盖安装完成。实际到期：{report['expiry']}，剩余约 {report['remaining']}。", flush=True)
+                # Installation is already successful. Save its evidence before the
+                # temporary build disappears, without turning a receipt failure
+                # into a failed installation or overwriting another device's record.
+                try:
+                    from signing_receipt import record_install
+                    receipt = record_install("nice-" + variant, app, plan["device"]["id"],
+                                             expected_bundle_id=plan["bundle"])
+                    print(f"统一到期检查记录：{receipt}", flush=True)
+                except Exception as error:
+                    print(f"警告：{name} 已安装成功，但签名到期记录保存失败：{error}\n"
+                          "本次未更新统一检查记录；保留的旧记录可能不代表本次安装。",
+                          file=sys.stderr, flush=True)
                 if report["extended"] is False:
                     print("注意：本次描述文件到期时间未延长，Apple/Xcode 仍返回相同或更早的到期时间。", flush=True)
             except (SigningError, OSError, ValueError, KeyError):
