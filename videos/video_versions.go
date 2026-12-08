@@ -26,6 +26,20 @@ var errVideoChanged = errors.New("video changed while being inspected")
 // even if a writer preserves the filename, byte count and mtime. Listing a
 // directory must not read many gigabytes of video content to produce validators.
 func videoVersion(root, name string, info fs.FileInfo) (string, error) {
+	lock := videoVersionLock(root, name)
+	lock.RLock()
+	defer lock.RUnlock()
+	generation, err := rawVideoVersion(root, name, info)
+	if err != nil {
+		return "", err
+	}
+	if version := videoRecoveryAlias(root, name, generation); version != "" {
+		return version, nil
+	}
+	return generation, nil
+}
+
+func rawVideoVersion(root, name string, info fs.FileInfo) (string, error) {
 	identity, err := videoFileIdentity(info)
 	if err != nil {
 		return "", err
@@ -228,6 +242,7 @@ const videoDeleteStagePrefix = ".nice-video-delete-"
 type videoDeleteHooks struct {
 	beforeStage func()
 	afterStage  func()
+	recovery    videoRecoveryHooks
 }
 
 func removeVersionedVideo(root, name, expected string) error {
@@ -261,27 +276,44 @@ func removeVersionedVideoWithHooks(ctx context.Context, root, name, expected str
 	if err != nil {
 		return err
 	}
+	recovery, err := newVideoDeleteRecovery(root, name, expected, digest, info)
+	if err == nil {
+		err = writeVideoState(filepath.Join(directory, videoRecoveryFile), recovery)
+	}
+	if err == nil {
+		err = syncVideoDirectory(root)
+	}
+	if err != nil {
+		_ = removeVideoDeleteJournal(directory)
+		return err
+	}
 	staged := filepath.Join(directory, name)
 	if hooks.beforeStage != nil {
 		hooks.beforeStage()
 	}
 	if err := ctx.Err(); err != nil {
-		_ = os.Remove(directory)
+		_ = removeVideoDeleteJournal(directory)
 		return err
 	}
 	if err := os.Rename(filepath.Join(root, name), staged); err != nil {
-		_ = os.Remove(directory)
+		_ = removeVideoDeleteJournal(directory)
 		return err
 	}
 	restore := func(cause error) error {
-		if err := restoreStagedImage(root, directory, name); err != nil {
-			log.Printf("[VIDEO DELETE] 删除中止，已保留待恢复视频: %s (%v)", staged, err)
-			return fmt.Errorf("%w: 视频保留在服务端 %s，请核对并恢复", cause, directory)
+		if err := restoreStagedVideo(root, directory, name, &recovery, hooks.recovery); err != nil {
+			log.Printf("[VIDEO DELETE] 删除中止，视频或恢复记录已保留；请检查 %s 及 %s，修复存储问题后重启恢复 (%v)", filepath.Join(root, name), directory, err)
+			return fmt.Errorf("%w: 视频或恢复记录已保留，请检查原文件及服务端 %s，修复存储问题后重启恢复", cause, directory)
 		}
 		return cause
 	}
 	if hooks.afterStage != nil {
 		hooks.afterStage()
+	}
+	if err := syncVideoDirectory(directory); err != nil {
+		return restore(err)
+	}
+	if err := syncVideoDirectory(root); err != nil {
+		return restore(err)
 	}
 	current, err := os.Lstat(staged)
 	if err != nil {
@@ -306,7 +338,9 @@ func removeVersionedVideoWithHooks(ctx context.Context, root, name, expected str
 	if err := os.Remove(staged); err != nil {
 		return restore(err)
 	}
-	_ = os.Remove(directory)
+	if err := removeVideoDeleteJournal(directory); err != nil {
+		log.Printf("[VIDEO DELETE] 视频已删除，恢复日志待清理: %s (%v)", directory, err)
+	}
 	return nil
 }
 
@@ -320,20 +354,8 @@ func recoverStagedVideoDeletes(root string) {
 			continue
 		}
 		directory := filepath.Join(root, entry.Name())
-		files, err := os.ReadDir(directory)
-		if err != nil {
-			continue
-		}
-		if len(files) == 0 {
-			_ = os.Remove(directory)
-			continue
-		}
-		if len(files) != 1 || !files[0].Type().IsRegular() || !validVideoName(files[0].Name()) {
-			log.Printf("[VIDEO DELETE] 保留异常删除暂存目录: %s", directory)
-			continue
-		}
-		if err := restoreStagedImage(root, directory, files[0].Name()); err != nil {
-			log.Printf("[VIDEO DELETE] 已保留待恢复视频: %s (%v)", filepath.Join(directory, files[0].Name()), err)
+		if err := recoverVideoDeleteDirectory(root, directory); err != nil {
+			log.Printf("[VIDEO DELETE] 已保留待恢复视频或日志: %s (%v)", directory, err)
 		}
 	}
 }
