@@ -1,0 +1,69 @@
+NiceVideos full video cleanup benchmark raw evidence
+Date: 2026-12-10
+Baseline commit: 83fb23a34d298d29174080c9fbac143787435ca9
+Baseline source: git archive of that commit plus the same video_cleanup_bench_test.go
+Current source: working tree with video_digest.go and video_cleanup.go changes
+Go: go1.26.12 linux/amd64
+CPU: AMD EPYC 9V74 80-Core Processor
+GOMAXPROCS: 9 (default; benchmark suffix -9)
+Fixture TMPDIR: /workspace/scratch/894c0eba1ee9/bench-disk-tmp
+Fixture filesystem: /dev/vdb, ext4 (findmnt); stat -f reports ext2/ext3
+Fixtures: 1024 MiB of deterministic pseudorandom bytes, fully written and fsynced.
+Page cache: not evicted. These are warm-cache disk-backed host measurements.
+Sampling: -benchtime=1x -count=3; no race instrumentation during benchmarks.
+Digest operation: one video read and SHA-256 checked completely twice.
+Delete operation: two videos, each with two complete checks and production HTTP
+  DELETE handling (journal, fsync, stage, unlink, receipt); files are prepared
+  outside the timer. Clients1 submits serially; Clients2 submits concurrently.
+Current cleanup limit: VIDEO_CLEANUP_CONCURRENCY=2.
+Excludes: phone work, Android optional HEAD/local digest, network transfer.
+Groups ran sequentially with other CPU/IO tests paused.
+Earlier /tmp runs used tmpfs and are intentionally not substituted here.
+
+BASELINE COMMAND
+Working directory: /workspace/scratch/894c0eba1ee9/nice-baseline/videos
+TMPDIR=/workspace/scratch/894c0eba1ee9/bench-disk-tmp NICE_VIDEO_BENCH_MIB=1024 VIDEO_DIR=/tmp/nice-perf-baseline/media STATIC_DIR=/tmp/nice-perf-baseline/static DATA_DIR=/tmp/nice-perf-baseline/data /workspace/scratch/894c0eba1ee9/toolchains/go/bin/go test -run '^$' -bench 'BenchmarkVideoCleanup' -benchtime=1x -count=3 -benchmem
+
+BASELINE RAW STDOUT
+goos: linux
+goarch: amd64
+pkg: video-site
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkVideoCleanupDigest/MiB1024/Legacy256KiB-9         	       1	1458197879 ns/op	1472.70 MB/s	       702.2 video-MiB/s	  527272 B/op	      41 allocs/op
+BenchmarkVideoCleanupDigest/MiB1024/Legacy256KiB-9         	       1	1457286079 ns/op	1473.62 MB/s	       702.7 video-MiB/s	  527288 B/op	      42 allocs/op
+BenchmarkVideoCleanupDigest/MiB1024/Legacy256KiB-9         	       1	1436524785 ns/op	1494.92 MB/s	       712.8 video-MiB/s	  527272 B/op	      41 allocs/op
+BenchmarkVideoCleanupDigest/MiB1024/Current-9              	       1	1417464469 ns/op	1515.02 MB/s	       722.4 video-MiB/s	  526936 B/op	      36 allocs/op
+BenchmarkVideoCleanupDigest/MiB1024/Current-9              	       1	1392613694 ns/op	1542.05 MB/s	       735.3 video-MiB/s	  527608 B/op	      46 allocs/op
+BenchmarkVideoCleanupDigest/MiB1024/Current-9              	       1	1425633516 ns/op	1506.34 MB/s	       718.3 video-MiB/s	  527272 B/op	      41 allocs/op
+BenchmarkVideoCleanupDelete/MiB1024/Clients1-9             	       1	2995347246 ns/op	1433.88 MB/s	       683.7 video-MiB/s	         2.000 videos/op	 1111560 B/op	     523 allocs/op
+BenchmarkVideoCleanupDelete/MiB1024/Clients1-9             	       1	3020944450 ns/op	1421.73 MB/s	       677.9 video-MiB/s	         2.000 videos/op	 1108688 B/op	     403 allocs/op
+BenchmarkVideoCleanupDelete/MiB1024/Clients1-9             	       1	2942346548 ns/op	1459.71 MB/s	       696.0 video-MiB/s	         2.000 videos/op	 1100136 B/op	     397 allocs/op
+BenchmarkVideoCleanupDelete/MiB1024/Clients2-9             	       1	3075467831 ns/op	1396.52 MB/s	       665.9 video-MiB/s	         2.000 videos/op	 1093416 B/op	     408 allocs/op
+BenchmarkVideoCleanupDelete/MiB1024/Clients2-9             	       1	3237363994 ns/op	1326.69 MB/s	       632.6 video-MiB/s	         2.000 videos/op	 1091424 B/op	     388 allocs/op
+BenchmarkVideoCleanupDelete/MiB1024/Clients2-9             	       1	2883040938 ns/op	1489.74 MB/s	       710.4 video-MiB/s	         2.000 videos/op	 1093064 B/op	     406 allocs/op
+PASS
+ok  	video-site	40.762s
+
+CURRENT COMMAND
+Working directory: /workspace/scratch/894c0eba1ee9/nice/videos
+TMPDIR=/workspace/scratch/894c0eba1ee9/bench-disk-tmp NICE_VIDEO_BENCH_MIB=1024 VIDEO_DIR=/tmp/nice-perf-current/media STATIC_DIR=/tmp/nice-perf-current/static DATA_DIR=/tmp/nice-perf-current/data VIDEO_CLEANUP_CONCURRENCY=2 /workspace/scratch/894c0eba1ee9/toolchains/go/bin/go test -run '^$' -bench 'BenchmarkVideoCleanup' -benchtime=1x -count=3 -benchmem
+
+CURRENT RAW STDOUT
+goos: linux
+goarch: amd64
+pkg: video-site
+cpu: AMD EPYC 9V74 80-Core Processor                
+BenchmarkVideoCleanupDigest/MiB1024/Legacy256KiB-9         	       1	1484007417 ns/op	1447.08 MB/s	       690.0 video-MiB/s	  527272 B/op	      41 allocs/op
+BenchmarkVideoCleanupDigest/MiB1024/Legacy256KiB-9         	       1	1491996343 ns/op	1439.34 MB/s	       686.3 video-MiB/s	  527640 B/op	      48 allocs/op
+BenchmarkVideoCleanupDigest/MiB1024/Legacy256KiB-9         	       1	1421309783 ns/op	1510.92 MB/s	       720.5 video-MiB/s	  526936 B/op	      36 allocs/op
+BenchmarkVideoCleanupDigest/MiB1024/Current-9              	       1	1340842739 ns/op	1601.59 MB/s	       763.7 video-MiB/s	  532248 B/op	      83 allocs/op
+BenchmarkVideoCleanupDigest/MiB1024/Current-9              	       1	1331598844 ns/op	1612.71 MB/s	       769.0 video-MiB/s	  532696 B/op	      93 allocs/op
+BenchmarkVideoCleanupDigest/MiB1024/Current-9              	       1	1309645739 ns/op	1639.74 MB/s	       781.9 video-MiB/s	  531400 B/op	      86 allocs/op
+BenchmarkVideoCleanupDelete/MiB1024/Clients1-9             	       1	3017911959 ns/op	1423.16 MB/s	       678.6 video-MiB/s	         2.000 videos/op	 1126464 B/op	     615 allocs/op
+BenchmarkVideoCleanupDelete/MiB1024/Clients1-9             	       1	3028494846 ns/op	1418.19 MB/s	       676.2 video-MiB/s	         2.000 videos/op	   60024 B/op	     483 allocs/op
+BenchmarkVideoCleanupDelete/MiB1024/Clients1-9             	       1	2879477334 ns/op	1491.58 MB/s	       711.2 video-MiB/s	         2.000 videos/op	  585152 B/op	     505 allocs/op
+BenchmarkVideoCleanupDelete/MiB1024/Clients2-9             	       1	1517191034 ns/op	2830.87 MB/s	      1350 video-MiB/s	         2.000 videos/op	   61272 B/op	     508 allocs/op
+BenchmarkVideoCleanupDelete/MiB1024/Clients2-9             	       1	1530389100 ns/op	2806.45 MB/s	      1338 video-MiB/s	         2.000 videos/op	 1117984 B/op	     496 allocs/op
+BenchmarkVideoCleanupDelete/MiB1024/Clients2-9             	       1	1457966541 ns/op	2945.86 MB/s	      1405 video-MiB/s	         2.000 videos/op	 1109752 B/op	     507 allocs/op
+PASS
+ok  	video-site	34.252s

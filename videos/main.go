@@ -2,7 +2,9 @@ package main
 
 import (
 	"archive/zip"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -58,6 +60,11 @@ func init() {
 	staticDir = getEnv("STATIC_DIR", "./static")
 	dataDir = getEnv("DATA_DIR", "./data")
 	port = getEnv("PORT", "8106")
+	cleanupLimit, err := parseVideoCleanupConcurrency(os.Getenv("VIDEO_CLEANUP_CONCURRENCY"))
+	if err != nil {
+		log.Printf("[VIDEO CLEANUP] %v; using %d", err, cleanupLimit)
+	}
+	videoCleanup = newVideoCleanupScheduler(cleanupLimit)
 
 	for _, d := range []string{videoDir, staticDir, dataDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -433,11 +440,17 @@ func uploadVideo(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "关闭上传文件失败", http.StatusInternalServerError)
 			return
 		}
-		videoDeleteMu.Lock()
-		err = os.Rename(out.Name(), dst)
-		videoDeleteMu.Unlock()
+		unlock, err := videoCleanup.acquirePath(r.Context(), videoDir, filepath.Base(dst))
+		if err == nil {
+			err = os.Rename(out.Name(), dst)
+			unlock()
+		}
 		if err != nil {
 			_ = os.Remove(out.Name())
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				http.Error(w, "上传已取消，未发布视频", http.StatusRequestTimeout)
+				return
+			}
 			http.Error(w, "发布上传文件失败", http.StatusInternalServerError)
 			return
 		}
@@ -541,6 +554,7 @@ func main() {
 	addr := ":" + port
 	log.Printf("视频站点已启动: http://localhost%s", addr)
 	log.Printf("视频目录: %s", videoDir)
+	log.Printf("完整视频校验/清理并发上限: %d (同名操作串行)", cap(videoCleanup.slots))
 	log.Printf("前端目录: %s", staticDir)
 	if err := http.ListenAndServe(addr, handler); err != nil {
 		log.Fatalf("服务启动失败: %v", err)
