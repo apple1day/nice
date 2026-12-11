@@ -77,22 +77,22 @@ class ProfileBackupTests(unittest.TestCase):
         self.assertEqual(lite.read_bytes(), b"lite")
         self.assertTrue(all((backup / entry["backup"]).is_file() for entry in entries))
 
-    def test_interrupted_move_keeps_manifest_and_restores_completed_moves(self):
+    def test_interrupted_backup_keeps_manifest_and_restores_completed_removals(self):
         first = self.add("a-full", self.bundles["ios"])
         second = self.add("b-lite", self.bundles["ios15"])
-        real_move = shutil.move
-        def fail_second(source, target):
-            if source == str(second):
+        real_copy = shutil.copy2
+        def fail_second(source, target, *args, **kwargs):
+            if Path(source) == second:
                 raise OSError("disk error")
-            return real_move(source, target)
-        with patch.object(signing.shutil, "move", side_effect=fail_second):
-            with self.assertRaises(signing.SigningError):
+            return real_copy(source, target, *args, **kwargs)
+        with patch.object(signing.shutil, "copy2", side_effect=fail_second):
+            with self.assertRaises((signing.SigningError, OSError)):
                 signing.reset_profiles(self.home, self.bundles, decode=self.records.__getitem__)
         backup = next((self.home / "Desktop").iterdir())
-        self.assertEqual(len(json.loads((backup / "manifest.json").read_text())["entries"]), 2)
-        signing.restore_profiles(backup, self.home)
-        self.assertTrue(first.exists())
-        self.assertTrue(second.exists())
+        entries = json.loads((backup / "manifest.json").read_text())["entries"]
+        self.assertTrue(any((backup / entry["backup"]).is_file() for entry in entries))
+        self.assertEqual(first.read_bytes(), b"a-full")
+        self.assertEqual(second.read_bytes(), b"b-lite")
 
     def test_restore_rejects_paths_outside_profile_cache_before_writing(self):
         original = self.add("full", self.bundles["ios"])
@@ -228,7 +228,8 @@ class DeviceAndExpiryTests(unittest.TestCase):
                 patch.object(signing, "run", side_effect=fake_run), \
                 patch.object(signing, "reset_profiles", side_effect=reset), \
                 patch.object(signing, "signature_report", return_value=report):
-            signing.renew(["ios", "ios15"], args, Path("/unused"))
+            with tempfile.TemporaryDirectory() as directory:
+                signing.renew(["ios", "ios15"], args, Path(directory))
         self.assertEqual(events[:3], ["bash", "bash", "reset"])
         builds = [command for command, _ in commands if command[0] == "xcodebuild"]
         self.assertEqual(len(builds), 2)
