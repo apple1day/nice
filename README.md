@@ -110,6 +110,8 @@ open ios15/NiceVideos15.xcodeproj
 
 ## 两个 iOS 版本的签名续期
 
+两台固定手机的一行安装命令见根目录 [how_use.md](how_use.md)：完整版运行 `bash refresh-ios-signing.sh`，iOS 15 版运行 `bash refresh-ios15-signing.sh`。两个入口会强制续签并分别覆盖安装到已绑定的设备。
+
 在仓库根目录执行，先按 **⌘Q 完全退出 Xcode**。根目录 `refresh.sh` 默认覆盖两个独立版本：
 
 | 版本参数 | App / Scheme | 默认 Bundle ID | 可安装的系统 |
