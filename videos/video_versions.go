@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"log"
 	"mime"
@@ -14,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"unicode"
 	"unicode/utf8"
 )
@@ -128,6 +126,14 @@ func serveVersionedVideoDownload(w http.ResponseWriter, r *http.Request, root st
 		return
 	}
 	name := strings.TrimPrefix(r.URL.Path, "/api/download/")
+	if verifyRequested {
+		release, err := videoCleanup.acquireIO(r.Context())
+		if err != nil {
+			writeVideoVersionError(w, name, err)
+			return
+		}
+		defer release()
+	}
 	file, info, err := openVersionedVideo(root, name)
 	if err != nil {
 		writeVideoVersionError(w, name, err)
@@ -204,39 +210,6 @@ func videoContentProof(ctx context.Context, root, name string, file *os.File, be
 	return digest, nil
 }
 
-// Full content hashes are restricted to explicit cleanup verification. A generation check
-// brackets each read so a rewrite with a restored mtime cannot be authorized.
-func videoContentDigest(ctx context.Context, file *os.File, before fs.FileInfo) (string, error) {
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return "", err
-	}
-	hash := sha256.New()
-	count, err := io.CopyBuffer(hash, videoDigestReader{ctx, file}, make([]byte, 256*1024))
-	if err != nil {
-		return "", err
-	}
-	after, err := file.Stat()
-	if err != nil {
-		return "", err
-	}
-	if count != before.Size() || !sameVideoSnapshot(before, after) {
-		return "", errVideoChanged
-	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
-}
-
-type videoDigestReader struct {
-	ctx  context.Context
-	file *os.File
-}
-
-func (r videoDigestReader) Read(bytes []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.file.Read(bytes)
-}
-
 const videoDeleteStagePrefix = ".nice-video-delete-"
 
 type videoDeleteHooks struct {
@@ -253,6 +226,11 @@ func removeVersionedVideo(root, name, expected string) error {
 // check-then-Remove race. Rename itself changes ctime: compare the exact inode
 // and content before and after it, and preserve any unverified staged payload.
 func removeVersionedVideoWithHooks(ctx context.Context, root, name, expected string, hooks videoDeleteHooks) error {
+	release, err := videoCleanup.acquireDelete(ctx, root, name)
+	if err != nil {
+		return err
+	}
+	defer release()
 	file, info, err := openVersionedVideo(root, name)
 	if err != nil {
 		return err
@@ -366,13 +344,13 @@ func writeVideoVersionError(w http.ResponseWriter, name string, err error) {
 		writeJSONErr(w, "视频不存在或不是普通视频文件", http.StatusNotFound)
 	case errors.Is(err, errVideoChanged):
 		writeJSONErr(w, "远程视频已变化，未删除；请刷新列表并重新下载。若有同名冲突，请检查服务端 .nice-video-delete-* 暂存目录", http.StatusPreconditionFailed)
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		writeJSONErr(w, "视频校验或清理已取消；文件已保留，请刷新后重试。若列表缺失，请检查服务端 .nice-video-delete-* 暂存目录", http.StatusRequestTimeout)
 	default:
 		log.Printf("[VIDEO VERSION] %q: %v", name, err)
 		writeJSONErr(w, "视频版本校验失败，文件已保留；请检查权限和 .nice-video-delete-* 暂存目录", http.StatusInternalServerError)
 	}
 }
-
-var videoDeleteMu sync.Mutex
 
 func serveVersionedVideoDelete(w http.ResponseWriter, r *http.Request, root string) {
 	w.Header().Set("X-Nice-Video-Version", "1")
@@ -396,9 +374,7 @@ func serveVersionedVideoDelete(w http.ResponseWriter, r *http.Request, root stri
 		writeJSONErr(w, "视频版本无效，请刷新列表后重试", http.StatusPreconditionFailed)
 		return
 	}
-	videoDeleteMu.Lock()
 	err := removeVersionedVideoWithHooks(r.Context(), root, name, expected, videoDeleteHooks{})
-	videoDeleteMu.Unlock()
 	if err != nil {
 		writeVideoVersionError(w, name, err)
 		return

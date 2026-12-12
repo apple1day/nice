@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -113,7 +114,13 @@ func newNativeUploadHandler(root string, maxBytes int64) http.Handler {
 			nativeUploadError(w, http.StatusInsufficientStorage, "服务器无法创建临时文件，请检查空间和权限")
 			return
 		}
-		defer func() { _ = temp.Close(); _ = os.Remove(temp.Name()) }()
+		published := false
+		defer func() {
+			_ = temp.Close()
+			if !published {
+				_ = os.Remove(temp.Name())
+			}
+		}()
 		defer r.Body.Close()
 		count, err := io.CopyBuffer(temp, http.MaxBytesReader(w, r.Body, expected), make([]byte, 64*1024))
 		if err != nil || count != expected || r.Context().Err() != nil {
@@ -135,7 +142,18 @@ func newNativeUploadHandler(root string, maxBytes int64) http.Handler {
 		}
 		// An atomic, exclusive publication on the SAME filesystem. Unlike Rename,
 		// Link cannot overwrite a concurrently created target (including symlinks).
-		if err = os.Link(temp.Name(), target); err != nil {
+		unlock, err := videoCleanup.acquirePath(r.Context(), root, name)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				nativeUploadError(w, http.StatusRequestTimeout, "上传已取消，未发布视频")
+			} else {
+				nativeUploadError(w, http.StatusInternalServerError, "服务器无法发布视频")
+			}
+			return
+		}
+		err = os.Link(temp.Name(), target)
+		if err != nil {
+			unlock()
 			if os.IsExist(err) {
 				nativeUploadError(w, http.StatusConflict, "服务器已存在同名项目，未覆盖")
 			} else {
@@ -143,11 +161,22 @@ func newNativeUploadHandler(root string, maxBytes int64) http.Handler {
 			}
 			return
 		}
+		published = true
+		// Removing the temporary hard link changes the published inode's ctime.
+		// Finish it under the same pathname lease, before a cleanup can start.
+		// On failure retain both links; a deferred retry outside the lease would
+		// introduce another uncoordinated generation change.
+		if err := os.Remove(temp.Name()); err != nil {
+			unlock()
+			nativeUploadError(w, http.StatusInternalServerError, "视频已发布但上传暂存清理失败，请刷新列表并检查服务器")
+			return
+		}
 		// Persist the directory entry where supported before acknowledging success.
 		if directory, openErr := os.Open(root); openErr == nil {
 			_ = directory.Sync()
 			_ = directory.Close()
 		}
+		unlock()
 		nativeUploadJSON(w, http.StatusCreated, nativeUploadReceipt{1, uploadID, name, count})
 	})
 }
